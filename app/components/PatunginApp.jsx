@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import Link from "next/link";
 import { calculateSplit } from "../lib/calculateSplit";
 import { compressToDataUrl } from "../lib/compressImage";
+import { buildReceiptModel, receiptToText, asWhatsAppMono } from "../lib/receiptModel";
+import { renderReceiptImage } from "../lib/renderReceiptImage";
 import "../porsi.css";
 
 
@@ -365,6 +367,7 @@ export default function PatunginApp({ receiptId, initialState }) {
   const [scanBanner, setScanBanner] = useState(false);
   const [scannedIds, setScannedIds] = useState(() => new Set());
   const [toast, setToast] = useState(null);
+  const [sharing, setSharing] = useState(false);
 
   // Scan struk
   const [scan, setScan] = useState(null); // null | "choose" | "busy"
@@ -554,19 +557,12 @@ export default function PatunginApp({ receiptId, initialState }) {
     return `conic-gradient(${stops.join(", ")})`;
   }, [breakdown, grandTotal]);
 
-  const summaryText = useMemo(() => {
-    const parts = [];
-    if (fee.tax > 0) parts.push(`pajak ${rp(fee.tax)}`);
-    if (fee.svc > 0) parts.push(`service ${rp(fee.svc)}`);
-    if (fee.disc > 0) parts.push(`diskon -${rp(fee.disc)}`);
-    const lines = ["*Patungan makan bareng*", `Total struk: ${rp(grandTotal)}`, ""];
-    results.forEach((r) => lines.push(`${r.name}: ${rp(r.rounded)}`));
-    lines.push("");
-    if (parts.length) lines.push(`Sudah termasuk ${parts.join(", ")}.`);
-    lines.push(splitMode === "equal" ? "Dibagi rata." : "Dibagi sesuai pesanan.");
-    lines.push("Dihitung pakai Porsi");
-    return lines.join("\n");
-  }, [fee, grandTotal, results, splitMode]);
+  // Teks bergaya struk (dipakai untuk pratinjau, salin, dan kirim teks ke WA).
+  const summaryText = useMemo(
+    () => receiptToText(buildReceiptModel({ breakdown, sumLines, grandTotal, splitMode, receiptId })),
+    [breakdown, sumLines, grandTotal, splitMode, receiptId]
+  );
+  const waText = useMemo(() => asWhatsAppMono(summaryText), [summaryText]);
 
   // ---------- Navigasi ----------
   function goStep(n) {
@@ -870,11 +866,46 @@ export default function PatunginApp({ receiptId, initialState }) {
   // ---------- Hasil ----------
   async function copySummary() {
     try {
-      await navigator.clipboard.writeText(summaryText);
-      showToast("Ringkasan disalin. Tinggal tempel di chat.");
+      await navigator.clipboard.writeText(waText);
+      showToast("Struk disalin. Tinggal tempel di chat.");
     } catch {
       setPreviewOpen(true);
       showToast("Browser menolak akses salin. Salin manual dari pratinjau pesan.");
+    }
+  }
+
+  // Bagikan struk sebagai gambar. HP: lewat share sheet (pilih WhatsApp).
+  // Desktop: salin gambar ke clipboard (tempel di WhatsApp Web), kalau gagal diunduh.
+  async function shareReceipt() {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const rows = buildReceiptModel({ breakdown, sumLines, grandTotal, splitMode, receiptId });
+      const blob = await renderReceiptImage(rows);
+      const file = new File([blob], "struk-porsi.png", { type: "image/png" });
+
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title: "Struk patungan" });
+        return;
+      }
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        showToast("Gambar struk disalin. Tempel (Ctrl+V) di chat WhatsApp.");
+      } catch {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = file.name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("Gambar struk diunduh. Lampirkan di chat WhatsApp.");
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return; // user menutup share sheet
+      console.error("Gagal membagikan struk:", err);
+      showToast("Gagal membuat gambar struk. Coba kirim sebagai teks.");
+    } finally {
+      setSharing(false);
     }
   }
 
@@ -1306,11 +1337,14 @@ export default function PatunginApp({ receiptId, initialState }) {
                 </div>
 
                 <div className={cx("share")}>
-                  <a className={cx("btn", "btn-primary")} href={`https://wa.me/?text=${encodeURIComponent(summaryText)}`} target="_blank" rel="noopener noreferrer">
-                    <IcSend />Bagikan ke WhatsApp
+                  <button type="button" className={cx("btn", "btn-primary")} onClick={shareReceipt} disabled={sharing}>
+                    <IcSend />{sharing ? "Menyiapkan struk..." : "Bagikan struk ke WhatsApp"}
+                  </button>
+                  <a className={cx("btn", "btn-secondary")} href={`https://wa.me/?text=${encodeURIComponent(waText)}`} target="_blank" rel="noopener noreferrer">
+                    Kirim sebagai teks
                   </a>
                   <button type="button" className={cx("btn", "btn-secondary")} onClick={copySummary}>
-                    <IcCopy />Salin ringkasan
+                    <IcCopy />Salin struk
                   </button>
                 </div>
                 <div style={{ marginTop: 12 }}>
