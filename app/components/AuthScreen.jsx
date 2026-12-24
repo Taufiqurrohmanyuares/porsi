@@ -7,7 +7,6 @@ import "../porsi.css";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MAX_LOGIN_FAILS = 5;
 const LOCKOUT_SECONDS = 30;
-const RESEND_COOLDOWN_SECONDS = 60;
 
 function evaluatePassword(pw) {
   const checks = {
@@ -43,7 +42,7 @@ function mapAuthError(err) {
     return "Email atau kata sandi salah. Periksa kembali lalu coba lagi.";
   }
   if (/email not confirmed/i.test(msg)) {
-    return "Email belum diverifikasi. Masukkan kode verifikasi atau klik link di email kamu.";
+    return "Email belum dikonfirmasi di Supabase. Matikan Confirm Email di Supabase Auth atau cek email kamu.";
   }
   if (/user already registered|already been registered/i.test(msg)) {
     return "Email ini sudah terdaftar. Silakan masuk saja.";
@@ -128,19 +127,16 @@ function IcGoogle() {
 }
 
 export default function AuthScreen({ initialMode = "login", initialError = "", onSuccess }) {
-  // "login" | "register" | "forgot" | "verify" | "recovery"
+  // "login" | "register" | "forgot" | "recovery"
   const [mode, setMode] = useState(initialMode);
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [otpCode, setOtpCode] = useState("");
   const [showPw, setShowPw] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
-  const [resending, setResending] = useState(false);
-  const [resendCooldown, setResendCooldown] = useState(0);
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [lockoutSec, setLockoutSec] = useState(0);
   const [error, setError] = useState(initialError);
@@ -156,42 +152,12 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
     return () => clearTimeout(id);
   }, [lockoutSec]);
 
-  useEffect(() => {
-    if (resendCooldown <= 0) return;
-    const id = setTimeout(() => setResendCooldown((s) => Math.max(0, s - 1)), 1000);
-    return () => clearTimeout(id);
-  }, [resendCooldown]);
-
   const pwStrength = evaluatePassword(password);
 
   function switchMode(next) {
     setMode(next);
     setError("");
     setInfo("");
-    setOtpCode("");
-  }
-
-  async function handleResendVerification() {
-    if (resending || resendCooldown > 0 || !email.trim()) return;
-    setResending(true);
-    setError("");
-    setInfo("");
-    try {
-      const { error: resendErr } = await supabase.auth.resend({
-        type: "signup",
-        email: email.trim().toLowerCase(),
-        options: {
-          emailRedirectTo: typeof window !== "undefined" ? window.location.origin : undefined,
-        },
-      });
-      if (resendErr) throw resendErr;
-      setResendCooldown(RESEND_COOLDOWN_SECONDS);
-      setInfo("Email verifikasi baru sudah dikirim. Cek inbox atau folder spam kamu.");
-    } catch (err) {
-      setError(mapAuthError(err));
-    } finally {
-      setResending(false);
-    }
   }
 
   async function handleSubmit(e) {
@@ -243,33 +209,7 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
       return;
     }
 
-    // Mode 2: Verifikasi OTP 6 digit setelah daftar
-    if (mode === "verify") {
-      const token = otpCode.replace(/\D/g, "");
-      if (token.length < 6) {
-        setError("Masukkan kode verifikasi 6 digit dari email kamu.");
-        return;
-      }
-      setLoading(true);
-      try {
-        const { data, error: otpErr } = await supabase.auth.verifyOtp({
-          email: cleanEmail,
-          token,
-          type: "signup",
-        });
-        if (otpErr) throw otpErr;
-        if (data?.user) {
-          onSuccess?.(data.user);
-        }
-      } catch (err) {
-        setError(mapAuthError(err));
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
-
-    // Mode 3: Kirim link reset kata sandi
+    // Mode 2: Kirim link reset kata sandi
     if (mode === "forgot") {
       setLoading(true);
       try {
@@ -315,11 +255,6 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
           password,
         });
         if (signInErr) {
-          if (/email not confirmed/i.test(String(signInErr.message))) {
-            setMode("verify");
-            setInfo("Akunmu belum diverifikasi. Cek email untuk link atau kode 6 digit.");
-            return;
-          }
           const nextFails = failedAttempts + 1;
           setFailedAttempts(nextFails);
           if (nextFails >= MAX_LOGIN_FAILS) {
@@ -347,13 +282,10 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
         if (data?.session && data?.user) {
           onSuccess?.(data.user);
         } else {
-          setMode("verify");
-          setResendCooldown(RESEND_COOLDOWN_SECONDS);
+          setMode("login");
           setPassword("");
           setConfirmPassword("");
-          setInfo(
-            "Email verifikasi sudah dikirim! Klik tautan di email kamu atau masukkan kode 6 digit di bawah."
-          );
+          setInfo("Akun berhasil dibuat! Silakan masuk dengan email dan kata sandi kamu.");
         }
       }
     } catch (err) {
@@ -389,29 +321,25 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
     }
   }
 
-  const showBack = mode === "forgot" || mode === "verify";
+  const showBack = mode === "forgot";
 
   const title =
     mode === "login"
       ? "Selamat datang"
       : mode === "register"
         ? "Buat akun baru"
-        : mode === "verify"
-          ? "Verifikasi email"
-          : mode === "recovery"
-            ? "Kata sandi baru"
-            : "Reset kata sandi";
+        : mode === "recovery"
+          ? "Kata sandi baru"
+          : "Reset kata sandi";
 
   const subtitle =
     mode === "login"
       ? "Masuk untuk lanjut bagi tagihan"
       : mode === "register"
-        ? "Daftar gratis dan aman dengan verifikasi email"
-        : mode === "verify"
-          ? `Kami mengirim tautan & kode ke ${email || "email kamu"}`
-          : mode === "recovery"
-            ? "Buat kata sandi baru yang kuat untuk akunmu"
-            : "Masukkan email akunmu untuk kirim link reset";
+        ? "Daftar gratis dalam hitungan detik"
+        : mode === "recovery"
+          ? "Buat kata sandi baru yang kuat untuk akunmu"
+          : "Masukkan email akunmu untuk kirim link reset";
 
   return (
     <div className="pf pf-auth-page">
@@ -503,29 +431,8 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
                   placeholder="Alamat email"
                   aria-label="Alamat email"
                   value={email}
-                  readOnly={mode === "verify"}
                   onChange={(e) => {
                     setEmail(e.target.value);
-                    setError("");
-                  }}
-                />
-              </div>
-            )}
-
-            {mode === "verify" && (
-              <div className="pf-auth-field">
-                <IcShield />
-                <input
-                  id="auth-otp"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={8}
-                  placeholder="Kode verifikasi 6 digit"
-                  aria-label="Kode verifikasi 6 digit"
-                  value={otpCode}
-                  onChange={(e) => {
-                    setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 8));
                     setError("");
                   }}
                 />
@@ -644,30 +551,11 @@ export default function AuthScreen({ initialMode = "login", initialError = "", o
                     ? "Masuk"
                     : mode === "register"
                       ? "Daftar"
-                      : mode === "verify"
-                        ? "Verifikasi & Masuk"
-                        : mode === "recovery"
-                          ? "Simpan kata sandi baru"
-                          : "Kirim link reset"}
+                      : mode === "recovery"
+                        ? "Simpan kata sandi baru"
+                        : "Kirim link reset"}
             </button>
           </form>
-
-          {mode === "verify" && (
-            <div className="pf-verify-actions">
-              <button
-                type="button"
-                className="pf-auth-forgot"
-                onClick={handleResendVerification}
-                disabled={resending || resendCooldown > 0}
-              >
-                {resending
-                  ? "Mengirim ulang..."
-                  : resendCooldown > 0
-                    ? `Kirim ulang email (${resendCooldown}d)`
-                    : "Kirim ulang email verifikasi"}
-              </button>
-            </div>
-          )}
 
           {(mode === "login" || mode === "register") && (
             <>
