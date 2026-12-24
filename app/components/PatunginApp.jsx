@@ -127,6 +127,7 @@ const SCAN_LABELS = [
 ];
 
 const PAYMENT_STORAGE_KEY = "porsi.paymentInfo.v1";
+const RECENT_PEOPLE_KEY = "porsi.recentPeople.v1";
 const PAYMENT_PRESETS = [
   "BCA",
   "Mandiri",
@@ -242,6 +243,13 @@ const IcUser = makeIcon(
     <path d="M5 20c0-3.8 3.1-6.5 7-6.5s7 2.7 7 6.5" />
   </>,
   1.9
+);
+const IcDownload = makeIcon(
+  <>
+    <path d="M12 3v12m0 0-4-4m4 4 4-4" />
+    <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+  </>,
+  2
 );
 const IcLogout = makeIcon(
   <>
@@ -431,17 +439,23 @@ export default function PatunginApp({
   // Form item
   const [itemName, setItemName] = useState("");
   const [itemPrice, setItemPrice] = useState("");
+  const [itemQty, setItemQty] = useState(1);
   const [itemError, setItemError] = useState("");
   const [editId, setEditId] = useState(null);
 
-  // Form peserta
+  // Form peserta & saran cepat
   const [personName, setPersonName] = useState("");
   const [personError, setPersonError] = useState("");
+  const [recentPeople, setRecentPeople] = useState([]);
+
+  // Status lunas per peserta (disimpan lokal per tagihan)
+  const [paidIds, setPaidIds] = useState(() => new Set());
 
   // UI & bottom sheets
   const [feesOpen, setFeesOpen] = useState(false);
   const [openRows, setOpenRows] = useState({});
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [receiptPreviewUrl, setReceiptPreviewUrl] = useState("");
   const [receiptSheetOpen, setReceiptSheetOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [recentList, setRecentList] = useState([]);
@@ -483,6 +497,15 @@ export default function PatunginApp({
         .catch(() => {});
     }
     try {
+      const rawPeople = window.localStorage.getItem(RECENT_PEOPLE_KEY);
+      if (rawPeople) {
+        const parsed = JSON.parse(rawPeople);
+        if (Array.isArray(parsed)) setRecentPeople(parsed.filter((x) => typeof x === "string"));
+      }
+    } catch {
+      // abaikan
+    }
+    try {
       const raw = window.localStorage.getItem(PAYMENT_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -504,6 +527,54 @@ export default function PatunginApp({
       const next = { ...prev, ...patch };
       try {
         window.localStorage.setItem(PAYMENT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // abaikan
+      }
+      return next;
+    });
+  }, []);
+
+  // Muat status lunas untuk tagihan aktif
+  useEffect(() => {
+    if (typeof window === "undefined" || !activeReceiptId) return;
+    try {
+      const raw = window.localStorage.getItem(`porsi.paid.${activeReceiptId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setPaidIds(new Set(parsed));
+      }
+    } catch {
+      // abaikan
+    }
+  }, [activeReceiptId]);
+
+  const togglePaid = useCallback((participantId) => {
+    setPaidIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(participantId)) next.delete(participantId);
+      else next.add(participantId);
+      if (typeof window !== "undefined" && activeReceiptIdRef.current) {
+        try {
+          window.localStorage.setItem(
+            `porsi.paid.${activeReceiptIdRef.current}`,
+            JSON.stringify([...next])
+          );
+        } catch {
+          // abaikan
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const rememberPerson = useCallback((name) => {
+    setRecentPeople((prev) => {
+      const next = [name, ...prev.filter((n) => n.toLowerCase() !== name.toLowerCase())].slice(
+        0,
+        12
+      );
+      try {
+        window.localStorage.setItem(RECENT_PEOPLE_KEY, JSON.stringify(next));
       } catch {
         // abaikan
       }
@@ -883,6 +954,32 @@ export default function PatunginApp({
   );
   const waText = useMemo(() => asWhatsAppMono(summaryText), [summaryText]);
 
+  // Render pratinjau gambar struk thermal saat dibuka di langkah Hasil
+  useEffect(() => {
+    if (!previewOpen || screen !== "summary") return;
+    let active = true;
+    let url = "";
+    const rows = buildReceiptModel({
+      breakdown,
+      sumLines,
+      grandTotal,
+      splitMode,
+      receiptId: activeReceiptId,
+      payment: activePayment,
+    });
+    renderReceiptImage(rows)
+      .then((blob) => {
+        if (!active) return;
+        url = URL.createObjectURL(blob);
+        setReceiptPreviewUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [previewOpen, screen, breakdown, sumLines, grandTotal, splitMode, activeReceiptId, activePayment]);
+
   // ---------- Navigasi ----------
   function goStep(n) {
     if (n === 2 && !hasItems) return;
@@ -909,18 +1006,22 @@ export default function PatunginApp({
   // ---------- Item ----------
   function submitItem(e) {
     e.preventDefault();
-    const name = titleCase(itemName);
-    const price = parseInt(itemPrice || "0", 10);
-    if (!name) {
+    const baseName = titleCase(itemName);
+    const unitPrice = parseInt(itemPrice || "0", 10);
+    const qty = Math.max(1, Math.min(99, itemQty || 1));
+    if (!baseName) {
       setItemError("Isi nama item dulu.");
       focusId("f-name");
       return;
     }
-    if (!price) {
+    if (!unitPrice) {
       setItemError("Isi harga, minimal Rp 1.");
       focusId("f-price");
       return;
     }
+    const name = !editId && qty > 1 ? `${qty}x ${baseName}` : baseName;
+    const price = !editId ? unitPrice * qty : unitPrice;
+
     if (editId) {
       setItems((prev) =>
         prev.map((it) => (it.id === editId ? { ...it, name, price } : it))
@@ -937,6 +1038,7 @@ export default function PatunginApp({
     }
     setItemName("");
     setItemPrice("");
+    setItemQty(1);
     setItemError("");
     setEditId(null);
     focusId("f-name");
@@ -948,6 +1050,7 @@ export default function PatunginApp({
     setEditId(id);
     setItemName(it.name);
     setItemPrice(String(Math.round(it.price)));
+    setItemQty(1);
     setItemError("");
     setTimeout(() => {
       const el = document.getElementById("f-name");
@@ -962,6 +1065,7 @@ export default function PatunginApp({
     setEditId(null);
     setItemName("");
     setItemPrice("");
+    setItemQty(1);
     setItemError("");
   }
 
@@ -1064,23 +1168,30 @@ export default function PatunginApp({
     : "Belum diisi. Ketuk untuk tambah.";
 
   // ---------- Peserta & penandaan ----------
-  function submitPerson(e) {
-    e.preventDefault();
-    const name = nameCase(personName);
+  function addPersonByName(rawName) {
+    const name = nameCase(rawName);
     if (!name) {
       setPersonError("Isi nama peserta dulu.");
       focusId("p-name");
-      return;
+      return false;
     }
     if (participants.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
       setPersonError(`Nama "${name}" sudah ada. Tambahkan inisial, misal "${name} B".`);
       focusId("p-name");
-      return;
+      return false;
     }
     setParticipants((prev) => [...prev, { id: crypto.randomUUID(), name }]);
-    setPersonName("");
+    rememberPerson(name);
     setPersonError("");
-    focusId("p-name");
+    return true;
+  }
+
+  function submitPerson(e) {
+    e.preventDefault();
+    if (addPersonByName(personName)) {
+      setPersonName("");
+      focusId("p-name");
+    }
   }
 
   function removeParticipant(id) {
@@ -1237,6 +1348,33 @@ export default function PatunginApp({
     }
   }
 
+  async function downloadReceiptImage() {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const rows = buildReceiptModel({
+        breakdown,
+        sumLines,
+        grandTotal,
+        splitMode,
+        receiptId: activeReceiptId,
+        payment: activePayment,
+      });
+      const blob = await renderReceiptImage(rows);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "struk-porsi.png";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("Gambar struk diunduh. Tinggal kirim ke WhatsApp.");
+    } catch {
+      showToast("Gagal mengunduh gambar struk.");
+    } finally {
+      setSharing(false);
+    }
+  }
+
   async function shareReceipt() {
     if (sharing) return;
     setSharing(true);
@@ -1322,10 +1460,12 @@ export default function PatunginApp({
     setDiscountAmount(0);
     setItemName("");
     setItemPrice("");
+    setItemQty(1);
     setItemError("");
     setEditId(null);
     setPersonName("");
     setPersonError("");
+    setPaidIds(new Set());
     setFeesOpen(false);
     setOpenRows({});
     setPreviewOpen(false);
@@ -1450,6 +1590,32 @@ export default function PatunginApp({
           ? "Tersimpan"
           : "Draft";
 
+  const paidCount = breakdown.filter((b) => paidIds.has(b.id)).length;
+  const allPaid = breakdown.length > 0 && paidCount === breakdown.length;
+
+  const myFirstName = nameCase((userDisplayName || "").split(" ")[0] || "").slice(0, 16);
+  const quickSuggestions = useMemo(() => {
+    const existing = new Set(participants.map((p) => p.name.toLowerCase()));
+    const list = [];
+    if (authUser && myFirstName && !existing.has(myFirstName.toLowerCase())) {
+      list.push({ name: myFirstName, isMe: true });
+    }
+    for (const r of recentPeople) {
+      if (list.length >= 6) break;
+      const low = r.toLowerCase();
+      if (existing.has(low) || list.some((x) => x.name.toLowerCase() === low)) continue;
+      list.push({ name: r, isMe: false });
+    }
+    return list;
+  }, [authUser, myFirstName, participants, recentPeople]);
+
+  const parsedUnitPrice = parseInt(itemPrice || "0", 10);
+  const addButtonLabel = editId
+    ? "Simpan perubahan"
+    : itemQty > 1 && parsedUnitPrice > 0
+      ? `+ Tambah (${itemQty} × ${rp(parsedUnitPrice)} = ${rp(parsedUnitPrice * itemQty)})`
+      : "+ Tambah item";
+
   // ==========================================
   // Render (Mobile App Shell)
   // ==========================================
@@ -1477,7 +1643,7 @@ export default function PatunginApp({
           aria-hidden="true"
         />
 
-        {/* Top App Bar */}
+        {/* Top App Bar (bersih & lega di HP) */}
         <header className={cx("top")}>
           <button
             type="button"
@@ -1486,34 +1652,21 @@ export default function PatunginApp({
             aria-label="Porsi, ke langkah pertama"
           >
             <Logo />
+            <span
+              className={cx(
+                "save-dot",
+                "brand-dot",
+                saveStatus === "saving" && "busy",
+                saveStatus === "error" && "bad",
+                saveStatus === "idle" && "idle"
+              )}
+              role="status"
+              aria-label={saveLabel}
+              title={saveLabel}
+            />
           </button>
 
-          <span
-            className={cx(
-              "save",
-              saveStatus === "saving" && "busy",
-              saveStatus === "error" && "bad",
-              saveStatus === "idle" && "idle"
-            )}
-            role="status"
-            title={saveLabel}
-          >
-            <span className={cx("save-dot")} aria-hidden="true" />
-            <span>{saveLabel}</span>
-          </span>
-
           <div className={cx("top-actions")}>
-            <button
-              type="button"
-              className={cx("top-ic", "mobile-only")}
-              onClick={() => setReceiptSheetOpen(true)}
-              aria-label="Lihat rincian struk"
-              title="Rincian struk"
-            >
-              <IcReceipt />
-              {items.length > 0 && <span className={cx("badge")}>{items.length}</span>}
-            </button>
-
             <button
               type="button"
               className={cx("top-ic")}
@@ -1522,17 +1675,6 @@ export default function PatunginApp({
               title="Riwayat"
             >
               <IcHistory />
-            </button>
-
-            <button
-              type="button"
-              className={cx("top-ic", "accent")}
-              onClick={copyLink}
-              disabled={copyingLink}
-              aria-label="Salin link tagihan"
-              title="Salin link"
-            >
-              <IcLink />
             </button>
 
             <button
@@ -1643,25 +1785,51 @@ export default function PatunginApp({
                         />
                       </div>
                     </div>
-                    <div className={cx("g-price")}>
-                      <label className={cx("lbl")} htmlFor="f-price">
-                        Harga
-                      </label>
-                      <div className={cx("field")}>
-                        <span className={cx("aff")}>Rp</span>
-                        <input
-                          id="f-price"
-                          type="text"
-                          inputMode="numeric"
-                          autoComplete="off"
-                          placeholder="0"
-                          value={itemPrice ? num(parseInt(itemPrice, 10)) : ""}
-                          onChange={(e) => {
-                            setItemPrice(e.target.value.replace(/\D/g, "").slice(0, 9));
-                            setItemError("");
-                          }}
-                        />
+                    <div className={cx("g-price-qty")}>
+                      <div className={cx("g-price")}>
+                        <label className={cx("lbl")} htmlFor="f-price">
+                          {editId ? "Harga total" : itemQty > 1 ? "Harga satuan" : "Harga"}
+                        </label>
+                        <div className={cx("field")}>
+                          <span className={cx("aff")}>Rp</span>
+                          <input
+                            id="f-price"
+                            type="text"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            placeholder="0"
+                            value={itemPrice ? num(parseInt(itemPrice, 10)) : ""}
+                            onChange={(e) => {
+                              setItemPrice(e.target.value.replace(/\D/g, "").slice(0, 9));
+                              setItemError("");
+                            }}
+                          />
+                        </div>
                       </div>
+                      {!editId && (
+                        <div className={cx("g-qty")}>
+                          <span className={cx("lbl")}>Jumlah</span>
+                          <div className={cx("qty-box")} role="group" aria-label="Jumlah item">
+                            <button
+                              type="button"
+                              aria-label="Kurangi jumlah"
+                              disabled={itemQty <= 1}
+                              onClick={() => setItemQty((q) => Math.max(1, q - 1))}
+                            >
+                              −
+                            </button>
+                            <span>{itemQty}</span>
+                            <button
+                              type="button"
+                              aria-label="Tambah jumlah"
+                              disabled={itemQty >= 99}
+                              onClick={() => setItemQty((q) => Math.min(99, q + 1))}
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                   {itemError && (
@@ -1672,7 +1840,7 @@ export default function PatunginApp({
                   )}
                   <div className={cx("add-actions")}>
                     <button type="submit" className={cx("btn", "btn-secondary")}>
-                      {editId ? "Simpan perubahan" : "+ Tambah item"}
+                      {addButtonLabel}
                     </button>
                     {editId && (
                       <button
@@ -1796,9 +1964,20 @@ export default function PatunginApp({
                 </div>
 
                 <section className={cx("panel")} aria-labelledby="h-peserta">
-                  <h2 className={cx("h2")} id="h-peserta" style={{ marginBottom: 10 }}>
-                    Peserta
-                  </h2>
+                  <div className={cx("h-row")} style={{ marginBottom: 10 }}>
+                    <h2 className={cx("h2")} id="h-peserta">
+                      Peserta
+                    </h2>
+                    <button
+                      type="button"
+                      className={cx("inline-pill")}
+                      onClick={copyLink}
+                      disabled={copyingLink}
+                    >
+                      <IcLink />
+                      Undang via link
+                    </button>
+                  </div>
                   <form className={cx("padd")} onSubmit={submitPerson} noValidate>
                     <label className={cx("sr")} htmlFor="p-name">
                       Nama peserta
@@ -1821,6 +2000,20 @@ export default function PatunginApp({
                       Tambah
                     </button>
                   </form>
+                  {quickSuggestions.length > 0 && (
+                    <div className={cx("quick-people")} aria-label="Saran peserta cepat">
+                      {quickSuggestions.map((s) => (
+                        <button
+                          key={s.name}
+                          type="button"
+                          className={cx("qchip", s.isMe && "me")}
+                          onClick={() => addPersonByName(s.name)}
+                        >
+                          + {s.isMe ? `${s.name} (Saya)` : s.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   {personError && (
                     <p className={cx("err")} role="alert">
                       <IcAlert />
@@ -2045,33 +2238,51 @@ export default function PatunginApp({
                   </div>
                 </div>
 
+                <div className={cx("paid-bar")}>
+                  <span className={cx("h2")}>Status pembayaran</span>
+                  <span className={cx("paid-pill", allPaid && "all")}>
+                    {allPaid ? "Lunas semua ✓" : `${paidCount}/${breakdown.length} lunas`}
+                  </span>
+                </div>
+
                 <ul className={cx("plist")} aria-label="Porsi tiap orang">
                   {breakdown.map((b) => {
                     const open = !!openRows[b.id];
+                    const isPaid = paidIds.has(b.id);
                     return (
-                      <li key={b.id} className={cx("pitem")}>
-                        <button
-                          type="button"
-                          className={cx("prow")}
-                          aria-expanded={open}
-                          onClick={() => setOpenRows((o) => ({ ...o, [b.id]: !o[b.id] }))}
-                        >
-                          <span
-                            className={cx("av", "lg")}
-                            style={{ "--c": b.color, "--t": b.textColor }}
-                            aria-hidden="true"
+                      <li key={b.id} className={cx("pitem", isPaid && "is-paid")}>
+                        <div className={cx("prow-wrap")}>
+                          <button
+                            type="button"
+                            className={cx("prow")}
+                            aria-expanded={open}
+                            onClick={() => setOpenRows((o) => ({ ...o, [b.id]: !o[b.id] }))}
                           >
-                            {initials(b.name)}
-                          </span>
-                          <span className={cx("pn")}>
-                            <b>{b.name}</b>
-                            <small>{b.sub}</small>
-                          </span>
-                          <span className={cx("pamt")}>{rp(b.total)}</span>
-                          <span className={cx("chev", open && "open")}>
-                            <IcChev />
-                          </span>
-                        </button>
+                            <span
+                              className={cx("av", "lg")}
+                              style={{ "--c": b.color, "--t": b.textColor }}
+                              aria-hidden="true"
+                            >
+                              {initials(b.name)}
+                            </span>
+                            <span className={cx("pn")}>
+                              <b>{b.name}</b>
+                              <small>{b.sub}</small>
+                            </span>
+                            <span className={cx("pamt")}>{rp(b.total)}</span>
+                            <span className={cx("chev", open && "open")}>
+                              <IcChev />
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className={cx("paid-btn", isPaid && "on")}
+                            aria-pressed={isPaid}
+                            onClick={() => togglePaid(b.id)}
+                          >
+                            {isPaid ? "Lunas ✓" : "Belum"}
+                          </button>
+                        </div>
                         {open && (
                           <div className={cx("pdet")}>
                             {b.lines.map((l, i) => (
@@ -2232,24 +2443,45 @@ export default function PatunginApp({
                   <button
                     type="button"
                     className={cx("btn", "btn-secondary")}
-                    onClick={copySummary}
+                    onClick={downloadReceiptImage}
+                    disabled={sharing}
                   >
-                    <IcCopy />
-                    Salin teks
+                    <IcDownload />
+                    Simpan PNG
                   </button>
                 </div>
 
-                <div style={{ marginTop: 10 }}>
+                <div className={cx("preview-row")}>
                   <button
                     type="button"
                     className={cx("linkbtn")}
                     aria-expanded={previewOpen}
                     onClick={() => setPreviewOpen((o) => !o)}
                   >
-                    {previewOpen ? "Sembunyikan pratinjau pesan" : "Lihat pratinjau pesan"}
+                    {previewOpen ? "Sembunyikan pratinjau" : "Lihat pratinjau struk"}
                   </button>
-                  {previewOpen && <pre className={cx("msg")}>{summaryText}</pre>}
+                  <button type="button" className={cx("linkbtn", "muted")} onClick={copySummary}>
+                    <IcCopy />
+                    Salin teks
+                  </button>
+                  <button type="button" className={cx("linkbtn", "muted")} onClick={copyLink}>
+                    <IcLink />
+                    Salin link
+                  </button>
                 </div>
+                {previewOpen && (
+                  <div className={cx("rc-preview")}>
+                    {receiptPreviewUrl ? (
+                      <img
+                        src={receiptPreviewUrl}
+                        alt="Pratinjau gambar struk Porsi"
+                        className={cx("rc-preview-img")}
+                      />
+                    ) : (
+                      <pre className={cx("msg")}>{summaryText}</pre>
+                    )}
+                  </div>
+                )}
 
                 <div className={cx("foot-actions")}>
                   <button
