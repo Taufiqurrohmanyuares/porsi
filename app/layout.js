@@ -1,4 +1,5 @@
 import "./globals.css";
+import PwaRegister from "./components/PwaRegister";
 
 export const metadata = {
   title: "Porsi — Bagi tagihan sesuai porsi",
@@ -34,7 +35,10 @@ export default function RootLayout({ children }) {
           rel="stylesheet"
         />
       </head>
-      <body>{children}</body>
+      <body>
+        <PwaRegister />
+        {children}
+      </body>
     </html>
   );
 }

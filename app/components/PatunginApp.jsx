@@ -2594,6 +2594,9 @@ export default function PatunginApp({
                     <IcLogout />
                     {signingOut ? "Keluar..." : "Keluar dari akun"}
                   </button>
+                  <a href="/privacy" className={cx("linkbtn")} style={{ alignSelf: "center" }}>
+                    Kebijakan Privasi
+                  </a>
                 </div>
               ) : (
                 <div className={cx("acc-box")}>
