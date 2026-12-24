@@ -956,35 +956,84 @@
   border-color: #CBC5F6;
 }
 
+.pf .pf-quick-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
 .pf .pf-quick-people {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 10px;
 }
 
-.pf .pf-qchip {
+.pf .pf-qchip-wrap {
+  display: inline-flex;
+  align-items: center;
   min-height: 32px;
-  padding: 0 11px;
   border-radius: 999px;
   border: 1px dashed #BDB8DC;
   background: var(--ground);
   color: var(--ink2);
-  font-size: 12.5px;
-  font-weight: 600;
+  overflow: hidden;
 }
 
-.pf .pf-qchip.pf-me {
+.pf .pf-qchip-wrap.pf-me {
   border-style: solid;
   border-color: #E8B25A;
   background: var(--or-t);
   color: var(--ink);
 }
 
-.pf .pf-qchip:hover {
+.pf .pf-qchip-add {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.pf .pf-qchip-add:hover {
   background: var(--tint);
-  border-color: var(--primary);
   color: var(--ink);
+}
+
+.pf .pf-qchip-del {
+  width: 26px;
+  min-height: 30px;
+  border: 0;
+  border-left: 1px solid rgba(189, 184, 220, 0.55);
+  background: transparent;
+  color: var(--ink3);
+  font-size: 15px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+
+.pf .pf-qchip-del:hover {
+  background: var(--badbg);
+  color: var(--bad);
+}
+
+.pf .pf-quick-clear {
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink3);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pf .pf-quick-clear:hover {
+  color: var(--bad);
 }
 
 .pf .pf-add-actions {

@@ -582,6 +582,27 @@ export default function PatunginApp({
     });
   }, []);
 
+  const forgetPerson = useCallback((name) => {
+    setRecentPeople((prev) => {
+      const next = prev.filter((n) => n.toLowerCase() !== name.toLowerCase());
+      try {
+        window.localStorage.setItem(RECENT_PEOPLE_KEY, JSON.stringify(next));
+      } catch {
+        // abaikan
+      }
+      return next;
+    });
+  }, []);
+
+  const clearRecentPeople = useCallback(() => {
+    setRecentPeople([]);
+    try {
+      window.localStorage.removeItem(RECENT_PEOPLE_KEY);
+    } catch {
+      // abaikan
+    }
+  }, []);
+
   const showToast = useCallback((msg, actionLabel, undo) => {
     clearTimeout(timers.current.toast);
     undoRef.current = undo || null;
@@ -2001,17 +2022,39 @@ export default function PatunginApp({
                     </button>
                   </form>
                   {quickSuggestions.length > 0 && (
-                    <div className={cx("quick-people")} aria-label="Saran peserta cepat">
-                      {quickSuggestions.map((s) => (
+                    <div className={cx("quick-wrap")}>
+                      <div className={cx("quick-people")} aria-label="Saran peserta cepat">
+                        {quickSuggestions.map((s) => (
+                          <span key={s.name} className={cx("qchip-wrap", s.isMe && "me")}>
+                            <button
+                              type="button"
+                              className={cx("qchip-add")}
+                              onClick={() => addPersonByName(s.name)}
+                            >
+                              + {s.isMe ? `${s.name} (Saya)` : s.name}
+                            </button>
+                            {!s.isMe && (
+                              <button
+                                type="button"
+                                className={cx("qchip-del")}
+                                aria-label={`Hapus saran ${s.name}`}
+                                onClick={() => forgetPerson(s.name)}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                      {recentPeople.length > 0 && (
                         <button
-                          key={s.name}
                           type="button"
-                          className={cx("qchip", s.isMe && "me")}
-                          onClick={() => addPersonByName(s.name)}
+                          className={cx("quick-clear")}
+                          onClick={clearRecentPeople}
                         >
-                          + {s.isMe ? `${s.name} (Saya)` : s.name}
+                          Hapus semua saran nama
                         </button>
-                      ))}
+                      )}
                     </div>
                   )}
                   {personError && (
