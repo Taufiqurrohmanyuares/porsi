@@ -53,9 +53,6 @@ function mapAuthError(err) {
   if (/unable to validate email|invalid email/i.test(msg)) {
     return "Format email tidak valid.";
   }
-  if (/token has expired|invalid.*otp|otp.*expired/i.test(msg)) {
-    return "Kode verifikasi salah atau sudah kedaluwarsa. Kirim ulang kode baru.";
-  }
   if (/provider is not enabled|unsupported provider/i.test(msg)) {
     return "Login Google belum diaktifkan di pengaturan Supabase.";
   }
@@ -88,15 +85,6 @@ function IcLock() {
     <svg className="pf-ic pf-auth-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="4" y="11" width="16" height="9.5" rx="2.5" />
       <path d="M8 11V7.5a4 4 0 0 1 8 0V11" />
-    </svg>
-  );
-}
-
-function IcShield() {
-  return (
-    <svg className="pf-ic pf-auth-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" />
-      <path d="m9 12 2 2 4-4" />
     </svg>
   );
 }

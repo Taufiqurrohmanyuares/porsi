@@ -2686,12 +2686,6 @@
   color: var(--ok);
 }
 
-.pf .pf-verify-actions {
-  display: flex;
-  justify-content: center;
-  margin-top: 12px;
-}
-
 .pf .pf-auth-alert {
   padding: 10px 13px;
   border-radius: 12px;
