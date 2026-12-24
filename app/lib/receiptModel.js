@@ -22,7 +22,15 @@ export function receiptNumber(receiptId) {
  *  kv      { left, right, style }   kiri-kanan (label + nominal)
  *  barcode { seed }                 dekorasi, hanya dipakai di gambar
  */
-export function buildReceiptModel({ breakdown, sumLines, grandTotal, splitMode, receiptId, date = new Date() }) {
+export function buildReceiptModel({
+  breakdown,
+  sumLines,
+  grandTotal,
+  splitMode,
+  receiptId,
+  payment = null,
+  date = new Date(),
+}) {
   const no = receiptNumber(receiptId);
   const rows = [
     { t: "center", text: "PORSI", style: "title" },
@@ -50,6 +58,25 @@ export function buildReceiptModel({ breakdown, sumLines, grandTotal, splitMode, 
   sumLines.forEach((l) => rows.push({ t: "kv", left: l.label, right: l.value, style: "normal" }));
   rows.push({ t: "kv", left: "TOTAL STRUK", right: rp(grandTotal), style: "total" });
   rows.push({ t: "rule", style: "double" });
+
+  const method = payment?.method?.trim() || "";
+  const account = payment?.account?.trim() || "";
+  const holder = payment?.holder?.trim() || "";
+  if (method || account || holder) {
+    rows.push({ t: "center", text: "TRANSFER KE", style: "bold" });
+    if (method && account) {
+      rows.push({ t: "kv", left: method, right: account, style: "normal" });
+    } else if (account) {
+      rows.push({ t: "center", text: account, style: "normal" });
+    } else if (method) {
+      rows.push({ t: "center", text: method, style: "normal" });
+    }
+    if (holder) {
+      rows.push({ t: "center", text: `a.n. ${holder}`, style: "muted" });
+    }
+    rows.push({ t: "rule", style: "dash" });
+  }
+
   rows.push({ t: "center", text: "*** TERIMA KASIH ***", style: "bold" });
   rows.push({ t: "center", text: "Dihitung pakai Porsi", style: "muted" });
   rows.push({ t: "barcode", seed: no });

@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { getReceiptState } from "../../lib/receiptRepository";
+import { isValidUuid } from "../../lib/serverSecurity";
 import PatunginApp from "../../components/PatunginApp";
 
 export const metadata = {
@@ -14,6 +15,7 @@ export const metadata = {
 
 export default async function ReceiptPage({ params }) {
   const { id } = await params;
+  if (!isValidUuid(id)) notFound();
 
   let initialState;
   try {

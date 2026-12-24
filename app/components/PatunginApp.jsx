@@ -1,19 +1,22 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
-import Link from "next/link";
 import { calculateSplit } from "../lib/calculateSplit";
 import { compressToDataUrl } from "../lib/compressImage";
 import { buildReceiptModel, receiptToText, asWhatsAppMono } from "../lib/receiptModel";
 import { renderReceiptImage } from "../lib/renderReceiptImage";
+import {
+  loadRecentReceipts,
+  upsertRecentReceipt,
+  removeRecentReceipt,
+} from "../lib/recentReceipts";
+import { supabase, isSupabaseConfigured } from "../lib/supabaseClient";
 import "../porsi.css";
-
 
 // ==========================================
 // Helper kecil
 // ==========================================
 
-// Semua class di porsi.css diawali "pf-". cx("btn", "btn-primary") -> "pf-btn pf-btn-primary"
 const cx = (...names) =>
   names
     .filter(Boolean)
@@ -21,11 +24,19 @@ const cx = (...names) =>
     .map((n) => `pf-${n}`)
     .join(" ");
 
-// Format ribuan manual (bukan toLocaleString) supaya server dan browser selalu sama.
 const num = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
 const rp = (n) => `Rp ${num(n)}`;
 
-const PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
+const PALETTE = [
+  "#2a78d6",
+  "#eb6834",
+  "#1baf7a",
+  "#eda100",
+  "#e87ba4",
+  "#008300",
+  "#6250d6",
+  "#e34948",
+];
 
 function luminance(hex) {
   const c = [1, 3, 5]
@@ -34,7 +45,6 @@ function luminance(hex) {
   return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 }
 
-// Pilih teks putih atau gelap, mana yang kontrasnya lebih baik di atas warna ini.
 function textOn(hex) {
   const L = luminance(hex);
   const white = 1.05 / (L + 0.05);
@@ -56,7 +66,6 @@ function nameCase(s) {
     .replace(/(^|\s)\S/g, (m) => m.toUpperCase());
 }
 
-// Nilai pajak/service/diskon (persen atau rupiah) jadi nominal rupiah.
 function resolveAmount(mode, value, subtotal) {
   const safe = Number.isFinite(value) && value > 0 ? value : 0;
   return mode === "amount" ? safe : subtotal * (safe / 100);
@@ -78,6 +87,20 @@ function initials(name) {
   return name.trim().charAt(0).toUpperCase() || "?";
 }
 
+function formatRelativeTime(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Date.now() - ts);
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return "Baru saja";
+  if (min < 60) return `${min} mnt lalu`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} jam lalu`;
+  const day = Math.floor(hr / 24);
+  if (day < 7) return `${day} hari lalu`;
+  const d = new Date(ts);
+  return `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()}`;
+}
+
 function initialAssignmentsMap(initialState) {
   const map = {};
   (initialState?.items ?? []).forEach((item) => {
@@ -97,7 +120,24 @@ const STEPS = [
 ];
 
 const MAX_IMAGE_MB = 25;
-const SCAN_LABELS = ["Mendeteksi baris item", "Membaca nama dan harga", "Merapikan daftar item"];
+const SCAN_LABELS = [
+  "Mendeteksi baris item",
+  "Membaca nama dan harga",
+  "Merapikan daftar item",
+];
+
+const PAYMENT_STORAGE_KEY = "porsi.paymentInfo.v1";
+const PAYMENT_PRESETS = [
+  "BCA",
+  "Mandiri",
+  "BRI",
+  "BNI",
+  "SeaBank",
+  "GoPay",
+  "OVO",
+  "DANA",
+  "ShopeePay",
+];
 
 // ==========================================
 // Ikon
@@ -188,23 +228,40 @@ const IcReset = makeIcon(
   </>,
   2.2
 );
+const IcHistory = makeIcon(
+  <>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 7.5v4.5l3 2" />
+  </>,
+  1.9
+);
+const IcPlus = makeIcon(<path d="M12 5v14M5 12h14" />, 2.3);
+const IcUser = makeIcon(
+  <>
+    <circle cx="12" cy="8.5" r="3.5" />
+    <path d="M5 20c0-3.8 3.1-6.5 7-6.5s7 2.7 7 6.5" />
+  </>,
+  1.9
+);
+const IcLogout = makeIcon(
+  <>
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+    <path d="M16 17l5-5-5-5M21 12H9" />
+  </>,
+  2
+);
 
 function Logo() {
   return (
     <>
-      <svg className={cx("logo-ic")} viewBox="0 0 28 32" fill="none" aria-hidden="true">
-        <path
-          d="M5 2.5h18A2.5 2.5 0 0 1 25.5 5v23.4l-3.1-2.1-3.1 2.1-3.1-2.1-3.1 2.1-3.1-2.1-3.1 2.1V5A2.5 2.5 0 0 1 5 2.5Z"
-          stroke="currentColor"
-          strokeWidth="2.8"
-          strokeLinejoin="round"
-        />
-        <rect className={cx("lgs")} x="8.4" y="8" width="11.2" height="2.6" rx="1.3" />
-        <rect className={cx("lgs")} x="8.4" y="13.6" width="4.2" height="2.6" rx="1.3" />
-        <rect className={cx("lgf")} x="14.4" y="13.2" width="5.2" height="3.4" rx="1.7" />
-        <rect className={cx("lgs")} x="8.4" y="19.2" width="4.2" height="2.6" rx="1.3" />
-        <rect className={cx("lgf")} x="14.4" y="18.8" width="5.2" height="3.4" rx="1.7" />
-      </svg>
+      <img
+        src="/logo.png"
+        alt=""
+        width={30}
+        height={30}
+        className={cx("logo-ic")}
+        aria-hidden="true"
+      />
       <span className={cx("wm")} aria-hidden="true">
         <span>P</span>
         <svg className={cx("wm-o")} viewBox="0 0 20 20">
@@ -237,7 +294,6 @@ function parseFee(mode, text) {
 function FeeInput({ id, mode, value, label, onChange }) {
   const [text, setText] = useState(() => formatFee(mode, value));
 
-  // Ikut berubah kalau nilainya diubah dari luar (preset, ganti satuan).
   useEffect(() => {
     setText((prev) => (parseFee(mode, prev) === value ? prev : formatFee(mode, value)));
   }, [mode, value]);
@@ -250,7 +306,6 @@ function FeeInput({ id, mode, value, label, onChange }) {
       next = digits ? num(parseInt(digits, 10)) : "";
     } else {
       next = raw.replace(/[^0-9.,]/g, "").slice(0, 5);
-      // Persen tidak boleh lebih dari 100 (server juga menolaknya).
       if (parseFee("percent", next) > 100) next = "100";
     }
     setText(next);
@@ -285,10 +340,20 @@ function FeeRow({ def, onMode, onValue }) {
           <small>{def.hint}</small>
         </span>
         <span className={cx("seg")} role="group" aria-label={`Satuan ${def.label}`}>
-          <button type="button" className={cx(isPct && "on")} aria-pressed={isPct} onClick={() => onMode("percent")}>
+          <button
+            type="button"
+            className={cx(isPct && "on")}
+            aria-pressed={isPct}
+            onClick={() => onMode("percent")}
+          >
             %
           </button>
-          <button type="button" className={cx(!isPct && "on")} aria-pressed={!isPct} onClick={() => onMode("amount")}>
+          <button
+            type="button"
+            className={cx(!isPct && "on")}
+            aria-pressed={!isPct}
+            onClick={() => onMode("amount")}
+          >
             Rp
           </button>
         </span>
@@ -301,7 +366,9 @@ function FeeRow({ def, onMode, onValue }) {
           label={`${def.label} ${isPct ? "dalam persen" : "dalam rupiah"}`}
           onChange={onValue}
         />
-        <span className={cx("fee-amt")}>{def.amount > 0 ? `${def.isDiscount ? "-" : ""}${rp(def.amount)}` : "Rp 0"}</span>
+        <span className={cx("fee-amt")}>
+          {def.amount > 0 ? `${def.isDiscount ? "-" : ""}${rp(def.amount)}` : "Rp 0"}
+        </span>
       </div>
       {def.presets.length > 0 && (
         <div className={cx("presets")}>
@@ -332,7 +399,17 @@ function FeeRow({ def, onMode, onValue }) {
 // Komponen utama
 // ==========================================
 
-export default function PatunginApp({ receiptId, initialState }) {
+export default function PatunginApp({
+  receiptId: initialReceiptId,
+  initialState,
+  initialUser = null,
+  onOpenAuth,
+  onSignedOut,
+}) {
+  const [authUser, setAuthUser] = useState(initialUser);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [activeReceiptId, setActiveReceiptId] = useState(initialReceiptId || null);
   const [screen, setScreen] = useState("items");
 
   const [items, setItems] = useState(initialState?.items ?? []);
@@ -341,7 +418,9 @@ export default function PatunginApp({ receiptId, initialState }) {
   const [splitMode, setSplitMode] = useState(initialState?.splitMode ?? "itemized");
 
   const [taxMode, setTaxMode] = useState(initialState?.taxMode ?? "percent");
-  const [taxValue, setTaxValue] = useState(initialState?.taxValue ?? initialState?.taxPercent ?? 0);
+  const [taxValue, setTaxValue] = useState(
+    initialState?.taxValue ?? initialState?.taxPercent ?? 0
+  );
   const [serviceMode, setServiceMode] = useState(initialState?.serviceMode ?? "percent");
   const [serviceValue, setServiceValue] = useState(
     initialState?.serviceValue ?? initialState?.servicePercent ?? 0
@@ -351,7 +430,7 @@ export default function PatunginApp({ receiptId, initialState }) {
 
   // Form item
   const [itemName, setItemName] = useState("");
-  const [itemPrice, setItemPrice] = useState(""); // hanya digit
+  const [itemPrice, setItemPrice] = useState("");
   const [itemError, setItemError] = useState("");
   const [editId, setEditId] = useState(null);
 
@@ -359,15 +438,23 @@ export default function PatunginApp({ receiptId, initialState }) {
   const [personName, setPersonName] = useState("");
   const [personError, setPersonError] = useState("");
 
-  // Tampilan
+  // UI & bottom sheets
   const [feesOpen, setFeesOpen] = useState(false);
   const [openRows, setOpenRows] = useState({});
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [receiptSheetOpen, setReceiptSheetOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [recentList, setRecentList] = useState([]);
   const [confirmReset, setConfirmReset] = useState(false);
   const [scanBanner, setScanBanner] = useState(false);
   const [scannedIds, setScannedIds] = useState(() => new Set());
   const [toast, setToast] = useState(null);
   const [sharing, setSharing] = useState(false);
+  const [copyingLink, setCopyingLink] = useState(false);
+
+  // Info transfer (disimpan di perangkat agar cukup isi sekali)
+  const [paymentOpen, setPaymentOpen] = useState(false);
+  const [payment, setPayment] = useState({ method: "", account: "", holder: "" });
 
   // Scan struk
   const [scan, setScan] = useState(null); // null | "choose" | "busy"
@@ -375,6 +462,7 @@ export default function PatunginApp({ receiptId, initialState }) {
   const [scanError, setScanError] = useState("");
   const cameraRef = useRef(null);
   const galleryRef = useRef(null);
+  const contentRef = useRef(null);
 
   const timers = useRef({});
   const undoRef = useRef(null);
@@ -383,28 +471,158 @@ export default function PatunginApp({ receiptId, initialState }) {
     return () => Object.values(t).forEach((id) => clearTimeout(id));
   }, []);
 
+  // Load recent receipts & saved payment info from localStorage on mount
+  useEffect(() => {
+    setRecentList(loadRecentReceipts());
+    if (!initialUser && isSupabaseConfigured) {
+      supabase.auth
+        .getSession()
+        .then(({ data }) => {
+          if (data?.session?.user) setAuthUser(data.session.user);
+        })
+        .catch(() => {});
+    }
+    try {
+      const raw = window.localStorage.getItem(PAYMENT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          setPayment({
+            method: String(parsed.method || ""),
+            account: String(parsed.account || ""),
+            holder: String(parsed.holder || ""),
+          });
+        }
+      }
+    } catch {
+      // abaikan
+    }
+  }, []);
+
+  const updatePayment = useCallback((patch) => {
+    setPayment((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        window.localStorage.setItem(PAYMENT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // abaikan
+      }
+      return next;
+    });
+  }, []);
+
   const showToast = useCallback((msg, actionLabel, undo) => {
     clearTimeout(timers.current.toast);
     undoRef.current = undo || null;
     setToast({ msg, action: actionLabel || "" });
-    timers.current.toast = setTimeout(() => setToast(null), 5200);
+    timers.current.toast = setTimeout(() => setToast(null), 4800);
   }, []);
 
-  // ---------- Auto-save to Supabase (debounced) ----------
-  const [saveStatus, setSaveStatus] = useState("idle");
+  // Helper: ambil header Authorization Bearer dari sesi Supabase aktif
+  const getAuthHeaders = useCallback(async (extra = {}) => {
+    const headers = { ...extra };
+    if (isSupabaseConfigured) {
+      try {
+        const { data } = await supabase.auth.getSession();
+        const token = data?.session?.access_token;
+        if (token) headers.Authorization = `Bearer ${token}`;
+      } catch {
+        // abaikan
+      }
+    }
+    return headers;
+  }, []);
+
+  // ---------- Lazy session creation ----------
+  const activeReceiptIdRef = useRef(activeReceiptId);
+  activeReceiptIdRef.current = activeReceiptId;
+  const creatingPromiseRef = useRef(null);
+
+  const ensureReceiptId = useCallback(async () => {
+    if (activeReceiptIdRef.current) return activeReceiptIdRef.current;
+    if (creatingPromiseRef.current) return creatingPromiseRef.current;
+
+    creatingPromiseRef.current = (async () => {
+      const headers = await getAuthHeaders();
+      const res = await fetch("/api/receipts", { method: "POST", headers });
+      const body = await res.json();
+      if (!res.ok || !body?.id) {
+        throw new Error(body?.error || "Gagal membuat sesi baru.");
+      }
+      const newId = body.id;
+      activeReceiptIdRef.current = newId;
+      setActiveReceiptId(newId);
+      if (typeof window !== "undefined") {
+        window.history.replaceState(null, "", `/r/${newId}`);
+      }
+      return newId;
+    })();
+
+    try {
+      return await creatingPromiseRef.current;
+    } finally {
+      creatingPromiseRef.current = null;
+    }
+  }, [getAuthHeaders]);
+
+  // ---------- Perhitungan ----------
+  const { results, grandTotal } = useMemo(
+    () =>
+      calculateSplit({
+        items,
+        participants,
+        assignments,
+        splitMode,
+        taxMode,
+        taxValue,
+        serviceMode,
+        serviceValue,
+        discountMode,
+        discountAmount,
+      }),
+    [
+      items,
+      participants,
+      assignments,
+      splitMode,
+      taxMode,
+      taxValue,
+      serviceMode,
+      serviceValue,
+      discountMode,
+      discountAmount,
+    ]
+  );
+
+  // ---------- Auto-save to Supabase (debounced, lazy-create on first edit) ----------
+  const [saveStatus, setSaveStatus] = useState(initialReceiptId ? "saved" : "idle");
   const isFirstRender = useRef(true);
-  const abortControllerRef = useRef(null); // Mencegah Race Condition di API
+  const skipNextSaveRef = useRef(false);
+  const abortControllerRef = useRef(null);
 
   useEffect(() => {
     if (isFirstRender.current) {
       isFirstRender.current = false;
       return;
     }
-    if (!receiptId) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+
+    const hasAnyContent =
+      items.length > 0 ||
+      participants.length > 0 ||
+      taxValue > 0 ||
+      serviceValue > 0 ||
+      discountAmount > 0;
+
+    if (!activeReceiptIdRef.current && !hasAnyContent) {
+      return;
+    }
 
     setSaveStatus("saving");
 
-    // Batalkan request sebelumnya jika user mengetik lagi sebelum 800ms
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -427,44 +645,78 @@ export default function PatunginApp({ receiptId, initialState }) {
       };
 
       try {
-        const res = await fetch(`/api/receipts/${receiptId}`, {
+        const id = await ensureReceiptId();
+        const res = await fetch(`/api/receipts/${id}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
-          signal: abortControllerRef.current.signal, // Menyematkan Abort Signal
+          signal: abortControllerRef.current.signal,
         });
         if (!res.ok) throw new Error("save failed");
         setSaveStatus("saved");
+        setRecentList(
+          upsertRecentReceipt({
+            id,
+            itemCount: items.length,
+            participantCount: participants.length,
+            grandTotal,
+            preview: items
+              .slice(0, 2)
+              .map((i) => i.name)
+              .join(", "),
+          })
+        );
       } catch (err) {
         if (err.name !== "AbortError") {
           setSaveStatus("error");
           console.error("Gagal menyimpan data:", err);
         }
       }
-    }, 800);
+    }, 650);
 
     return () => clearTimeout(timeout);
-  }, [items, participants, assignments, taxMode, taxValue, serviceMode, serviceValue, discountMode, discountAmount, splitMode, receiptId]);
+  }, [
+    items,
+    participants,
+    assignments,
+    taxMode,
+    taxValue,
+    serviceMode,
+    serviceValue,
+    discountMode,
+    discountAmount,
+    splitMode,
+    grandTotal,
+    ensureReceiptId,
+  ]);
 
-  // ---------- Perhitungan ----------
-  const { results, grandTotal } = useMemo(
-    () =>
-      calculateSplit({
-        items, participants, assignments, splitMode,
-        taxMode, taxValue, serviceMode, serviceValue, discountMode, discountAmount,
-      }),
-    [items, participants, assignments, splitMode, taxMode, taxValue, serviceMode, serviceValue, discountMode, discountAmount]
-  );
+  // Also record initial loaded /r/[id] into recent list
+  useEffect(() => {
+    if (!initialReceiptId) return;
+    setRecentList(
+      upsertRecentReceipt({
+        id: initialReceiptId,
+        itemCount: initialState?.items?.length ?? 0,
+        participantCount: initialState?.participants?.length ?? 0,
+        grandTotal,
+        preview: (initialState?.items ?? [])
+          .slice(0, 2)
+          .map((i) => i.name)
+          .join(", "),
+      })
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialReceiptId]);
 
   const subtotal = useMemo(() => items.reduce((sum, i) => sum + i.price, 0), [items]);
 
-  // Nominal pajak/service/diskon: yang mentah dipakai buat membagi per orang,
-  // yang dibulatkan dipakai buat tampilan (selisih pembulatan diserap supaya
-  // baris-barisnya pas dengan total).
   const fee = useMemo(() => {
     const rawTax = resolveAmount(taxMode, taxValue, subtotal);
     const rawSvc = resolveAmount(serviceMode, serviceValue, subtotal);
-    const rawDisc = Math.min(resolveAmount(discountMode, discountAmount, subtotal), subtotal + rawTax + rawSvc);
+    const rawDisc = Math.min(
+      resolveAmount(discountMode, discountAmount, subtotal),
+      subtotal + rawTax + rawSvc
+    );
     let tax = Math.round(rawTax);
     let svc = Math.round(rawSvc);
     let disc = Math.round(rawDisc);
@@ -475,19 +727,54 @@ export default function PatunginApp({ receiptId, initialState }) {
       else if (disc > 0) disc -= adj;
     }
     return { rawTax, rawSvc, rawDisc, tax, svc, disc };
-  }, [taxMode, taxValue, serviceMode, serviceValue, discountMode, discountAmount, subtotal, grandTotal]);
+  }, [
+    taxMode,
+    taxValue,
+    serviceMode,
+    serviceValue,
+    discountMode,
+    discountAmount,
+    subtotal,
+    grandTotal,
+  ]);
 
   const subtotalR = Math.round(subtotal);
 
   const sumLines = useMemo(() => {
     const lines = [{ label: "Subtotal", value: rp(subtotalR), cls: "" }];
-    if (fee.tax > 0) lines.push({ label: `Pajak${taxMode === "percent" ? ` ${pctText(taxValue)}%` : ""}`, value: rp(fee.tax), cls: "" });
-    if (fee.svc > 0) lines.push({ label: `Service${serviceMode === "percent" ? ` ${pctText(serviceValue)}%` : ""}`, value: rp(fee.svc), cls: "" });
-    if (fee.disc > 0) lines.push({ label: `Diskon${discountMode === "percent" ? ` ${pctText(discountAmount)}%` : ""}`, value: `-${rp(fee.disc)}`, cls: "minus" });
+    if (fee.tax > 0)
+      lines.push({
+        label: `Pajak${taxMode === "percent" ? ` ${pctText(taxValue)}%` : ""}`,
+        value: rp(fee.tax),
+        cls: "",
+      });
+    if (fee.svc > 0)
+      lines.push({
+        label: `Service${serviceMode === "percent" ? ` ${pctText(serviceValue)}%` : ""}`,
+        value: rp(fee.svc),
+        cls: "",
+      });
+    if (fee.disc > 0)
+      lines.push({
+        label: `Diskon${discountMode === "percent" ? ` ${pctText(discountAmount)}%` : ""}`,
+        value: `-${rp(fee.disc)}`,
+        cls: "minus",
+      });
     return lines;
-  }, [subtotalR, fee, taxMode, taxValue, serviceMode, serviceValue, discountMode, discountAmount]);
+  }, [
+    subtotalR,
+    fee,
+    taxMode,
+    taxValue,
+    serviceMode,
+    serviceValue,
+    discountMode,
+    discountAmount,
+  ]);
 
-  const unassigned = items.filter((it) => !assignments[it.id] || assignments[it.id].size === 0);
+  const unassigned = items.filter(
+    (it) => !assignments[it.id] || assignments[it.id].size === 0
+  );
   const nUn = unassigned.length;
   const ready2 = participants.length >= 2 && (splitMode === "equal" || nUn === 0);
   const hasItems = items.length > 0;
@@ -499,7 +786,11 @@ export default function PatunginApp({ receiptId, initialState }) {
         const lines = [];
         let itemCount = 0;
         if (splitMode === "equal") {
-          lines.push({ kind: "item", label: "Bagian rata dari subtotal", amount: Math.round(r.raw) });
+          lines.push({
+            kind: "item",
+            label: "Bagian rata dari subtotal",
+            amount: Math.round(r.raw),
+          });
         } else {
           items.forEach((it) => {
             const ids = [...(assignments[it.id] || [])];
@@ -520,12 +811,13 @@ export default function PatunginApp({ receiptId, initialState }) {
         if (svc > 0) lines.push({ kind: "svc", label: "Service", amount: svc });
         if (disc > 0) lines.push({ kind: "disc", label: "Diskon", amount: disc });
 
-        // Serap selisih pembulatan di baris terbesar supaya rincian = total.
         const signed = (l) => (l.kind === "disc" ? -l.amount : l.amount);
         const diff = r.rounded - lines.reduce((s, l) => s + signed(l), 0);
         if (diff !== 0 && lines.length) {
           const target =
-            [...lines].filter((l) => l.kind === "item").sort((a, b) => b.amount - a.amount)[0] || lines[0];
+            [...lines]
+              .filter((l) => l.kind === "item")
+              .sort((a, b) => b.amount - a.amount)[0] || lines[0];
           target.amount += target.kind === "disc" ? -diff : diff;
         }
 
@@ -557,10 +849,37 @@ export default function PatunginApp({ receiptId, initialState }) {
     return `conic-gradient(${stops.join(", ")})`;
   }, [breakdown, grandTotal]);
 
-  // Teks bergaya struk (dipakai untuk pratinjau, salin, dan kirim teks ke WA).
+  const activePayment = useMemo(() => {
+    const method = payment.method.trim();
+    const account = payment.account.trim();
+    const holder = payment.holder.trim();
+    return method || account || holder ? { method, account, holder } : null;
+  }, [payment]);
+
+  const paymentSummary = useMemo(() => {
+    if (!activePayment) return "Opsional · ikut tercetak di struk & WA";
+    return [
+      activePayment.method,
+      activePayment.account,
+      activePayment.holder ? `a.n. ${activePayment.holder}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }, [activePayment]);
+
   const summaryText = useMemo(
-    () => receiptToText(buildReceiptModel({ breakdown, sumLines, grandTotal, splitMode, receiptId })),
-    [breakdown, sumLines, grandTotal, splitMode, receiptId]
+    () =>
+      receiptToText(
+        buildReceiptModel({
+          breakdown,
+          sumLines,
+          grandTotal,
+          splitMode,
+          receiptId: activeReceiptId,
+          payment: activePayment,
+        })
+      ),
+    [breakdown, sumLines, grandTotal, splitMode, activeReceiptId, activePayment]
   );
   const waText = useMemo(() => asWhatsAppMono(summaryText), [summaryText]);
 
@@ -574,12 +893,14 @@ export default function PatunginApp({ receiptId, initialState }) {
 
   const stepIndex = STEPS.find((s) => s.key === screen).n;
 
-  // Setiap pindah langkah: balik ke atas dan fokus ke judul.
   const firstScreen = useRef(true);
   useEffect(() => {
     if (firstScreen.current) {
       firstScreen.current = false;
       return;
+    }
+    if (contentRef.current) {
+      contentRef.current.scrollTo({ top: 0, behavior: "instant" });
     }
     window.scrollTo(0, 0);
     document.getElementById("step-title")?.focus({ preventScroll: true });
@@ -601,7 +922,9 @@ export default function PatunginApp({ receiptId, initialState }) {
       return;
     }
     if (editId) {
-      setItems((prev) => prev.map((it) => (it.id === editId ? { ...it, name, price } : it)));
+      setItems((prev) =>
+        prev.map((it) => (it.id === editId ? { ...it, name, price } : it))
+      );
       setScannedIds((prev) => {
         const next = new Set(prev);
         next.delete(editId);
@@ -667,40 +990,78 @@ export default function PatunginApp({ receiptId, initialState }) {
   // ---------- Pajak, service, diskon ----------
   const feeSetters = {
     tax: { mode: taxMode, setMode: setTaxMode, value: taxValue, setValue: setTaxValue },
-    svc: { mode: serviceMode, setMode: setServiceMode, value: serviceValue, setValue: setServiceValue },
-    disc: { mode: discountMode, setMode: setDiscountMode, value: discountAmount, setValue: setDiscountAmount },
+    svc: {
+      mode: serviceMode,
+      setMode: setServiceMode,
+      value: serviceValue,
+      setValue: setServiceValue,
+    },
+    disc: {
+      mode: discountMode,
+      setMode: setDiscountMode,
+      value: discountAmount,
+      setValue: setDiscountAmount,
+    },
   };
 
   function changeFeeMode(key, mode) {
     const f = feeSetters[key];
     if (f.mode === mode) return;
     f.setMode(mode);
-    f.setValue(0); // satuan beda, angka lama tidak relevan lagi
+    f.setValue(0);
   }
 
   const feeDefs = [
     {
-      key: "tax", label: "Pajak", hint: "PB1 atau PPN, dihitung dari subtotal",
-      mode: taxMode, value: taxValue, amount: fee.tax,
-      presets: [{ label: "10%", value: 10 }],
+      key: "tax",
+      label: "Pajak",
+      hint: "PB1 atau PPN, dihitung dari subtotal",
+      mode: taxMode,
+      value: taxValue,
+      amount: fee.tax,
+      presets: [
+        { label: "10%", value: 10 },
+        { label: "11%", value: 11 },
+      ],
     },
     {
-      key: "svc", label: "Service charge", hint: "Dihitung dari subtotal",
-      mode: serviceMode, value: serviceValue, amount: fee.svc,
-      presets: [{ label: "5%", value: 5 }, { label: "7,5%", value: 7.5 }],
+      key: "svc",
+      label: "Service charge",
+      hint: "Dihitung dari subtotal",
+      mode: serviceMode,
+      value: serviceValue,
+      amount: fee.svc,
+      presets: [
+        { label: "5%", value: 5 },
+        { label: "7,5%", value: 7.5 },
+      ],
     },
     {
-      key: "disc", label: "Diskon", hint: "Dipotong dari total setelah pajak dan service",
-      mode: discountMode, value: discountAmount, amount: fee.disc, isDiscount: true,
+      key: "disc",
+      label: "Diskon",
+      hint: "Dipotong dari total setelah pajak dan service",
+      mode: discountMode,
+      value: discountAmount,
+      amount: fee.disc,
+      isDiscount: true,
       presets: [],
     },
   ];
 
   const feeParts = [];
-  if (fee.tax > 0) feeParts.push(`Pajak ${taxMode === "percent" ? `${pctText(taxValue)}%` : rp(fee.tax)}`);
-  if (fee.svc > 0) feeParts.push(`Service ${serviceMode === "percent" ? `${pctText(serviceValue)}%` : rp(fee.svc)}`);
-  if (fee.disc > 0) feeParts.push(`Diskon ${discountMode === "percent" ? `${pctText(discountAmount)}%` : rp(fee.disc)}`);
-  const feesSummary = feeParts.length ? feeParts.join(", ") : "Belum diisi. Ketuk untuk menambahkan.";
+  if (fee.tax > 0)
+    feeParts.push(`Pajak ${taxMode === "percent" ? `${pctText(taxValue)}%` : rp(fee.tax)}`);
+  if (fee.svc > 0)
+    feeParts.push(
+      `Service ${serviceMode === "percent" ? `${pctText(serviceValue)}%` : rp(fee.svc)}`
+    );
+  if (fee.disc > 0)
+    feeParts.push(
+      `Diskon ${discountMode === "percent" ? `${pctText(discountAmount)}%` : rp(fee.disc)}`
+    );
+  const feesSummary = feeParts.length
+    ? feeParts.join(" · ")
+    : "Belum diisi. Ketuk untuk tambah.";
 
   // ---------- Peserta & penandaan ----------
   function submitPerson(e) {
@@ -798,11 +1159,13 @@ export default function PatunginApp({ receiptId, initialState }) {
 
   async function handleScanFile(e) {
     const file = e.target.files?.[0];
-    e.target.value = ""; // supaya foto yang sama bisa dipilih lagi
+    e.target.value = "";
     if (!file) return;
 
     if (file.size > MAX_IMAGE_MB * 1024 * 1024) {
-      setScanError(`Ukuran foto kegedean (maks ${MAX_IMAGE_MB}MB). Coba foto ulang atau kompres dulu.`);
+      setScanError(
+        `Ukuran foto kegedean (maks ${MAX_IMAGE_MB}MB). Coba foto ulang atau kompres dulu.`
+      );
       setScan("choose");
       return;
     }
@@ -815,13 +1178,13 @@ export default function PatunginApp({ receiptId, initialState }) {
 
     try {
       const imageBase64 = await compressToDataUrl(file);
+      const headers = await getAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/receipts/scan", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ imageBase64 }),
       });
-
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -863,24 +1226,29 @@ export default function PatunginApp({ receiptId, initialState }) {
     }
   }
 
-  // ---------- Hasil ----------
+  // ---------- Hasil & Sesi ----------
   async function copySummary() {
     try {
       await navigator.clipboard.writeText(waText);
       showToast("Struk disalin. Tinggal tempel di chat.");
     } catch {
       setPreviewOpen(true);
-      showToast("Browser menolak akses salin. Salin manual dari pratinjau pesan.");
+      showToast("Browser menolak akses salin. Salin manual dari pratinjau.");
     }
   }
 
-  // Bagikan struk sebagai gambar. HP: lewat share sheet (pilih WhatsApp).
-  // Desktop: salin gambar ke clipboard (tempel di WhatsApp Web), kalau gagal diunduh.
   async function shareReceipt() {
     if (sharing) return;
     setSharing(true);
     try {
-      const rows = buildReceiptModel({ breakdown, sumLines, grandTotal, splitMode, receiptId });
+      const rows = buildReceiptModel({
+        breakdown,
+        sumLines,
+        grandTotal,
+        splitMode,
+        receiptId: activeReceiptId,
+        payment: activePayment,
+      });
       const blob = await renderReceiptImage(rows);
       const file = new File([blob], "struk-porsi.png", { type: "image/png" });
 
@@ -890,7 +1258,7 @@ export default function PatunginApp({ receiptId, initialState }) {
       }
       try {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-        showToast("Gambar struk disalin. Tempel (Ctrl+V) di chat WhatsApp.");
+        showToast("Gambar struk disalin. Tempel di chat WhatsApp.");
       } catch {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -901,7 +1269,7 @@ export default function PatunginApp({ receiptId, initialState }) {
         showToast("Gambar struk diunduh. Lampirkan di chat WhatsApp.");
       }
     } catch (err) {
-      if (err?.name === "AbortError") return; // user menutup share sheet
+      if (err?.name === "AbortError") return;
       console.error("Gagal membagikan struk:", err);
       showToast("Gagal membuat gambar struk. Coba kirim sebagai teks.");
     } finally {
@@ -909,28 +1277,125 @@ export default function PatunginApp({ receiptId, initialState }) {
     }
   }
 
-  function copyLink() {
-    if (typeof window === "undefined") return;
-    navigator.clipboard?.writeText(window.location.href).catch(() => {});
-    showToast("Link tagihan disalin. Teman bisa membukanya untuk ikut menandai.");
+  async function copyAccount() {
+    if (!activePayment?.account) return;
+    try {
+      await navigator.clipboard.writeText(activePayment.account);
+      showToast(`Nomor ${activePayment.method || "rekening"} disalin.`);
+    } catch {
+      showToast("Gagal menyalin nomor rekening.");
+    }
   }
 
-  async function startNewReceipt() {
+  async function copyLink() {
+    if (typeof window === "undefined" || copyingLink) return;
+    setCopyingLink(true);
+    try {
+      const id = await ensureReceiptId();
+      const url = `${window.location.origin}/r/${id}`;
+      await navigator.clipboard?.writeText(url);
+      showToast("Link tagihan disalin. Teman bisa buka untuk ikut menandai.");
+    } catch (err) {
+      showToast(err.message || "Gagal menyalin link tagihan.");
+    } finally {
+      setCopyingLink(false);
+    }
+  }
+
+  function resetToFreshBill() {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    skipNextSaveRef.current = true;
+    activeReceiptIdRef.current = null;
+    setActiveReceiptId(null);
+    setScreen("items");
+    setItems([]);
+    setParticipants([]);
+    setAssignments({});
+    setSplitMode("itemized");
+    setTaxMode("percent");
+    setTaxValue(0);
+    setServiceMode("percent");
+    setServiceValue(0);
+    setDiscountMode("amount");
+    setDiscountAmount(0);
+    setItemName("");
+    setItemPrice("");
+    setItemError("");
+    setEditId(null);
+    setPersonName("");
+    setPersonError("");
+    setFeesOpen(false);
+    setOpenRows({});
+    setPreviewOpen(false);
+    setScanBanner(false);
+    setScannedIds(new Set());
+    setConfirmReset(false);
+    setHistoryOpen(false);
+    setReceiptSheetOpen(false);
+    setSaveStatus("idle");
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", "/");
+    }
+    showToast("Tagihan baru siap diisi.");
+  }
+
+  function startNewReceipt() {
     if (!confirmReset) {
       setConfirmReset(true);
       clearTimeout(timers.current.reset);
       timers.current.reset = setTimeout(() => setConfirmReset(false), 4000);
       return;
     }
+    resetToFreshBill();
+  }
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
     try {
-      const res = await fetch("/api/receipts", { method: "POST" });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || "Gagal membuat struk baru.");
-      window.location.assign(`/r/${body.id}`); // muat ulang penuh supaya state bersih
-    } catch (err) {
-      setConfirmReset(false);
-      showToast(err.message || "Gagal membuat struk baru, coba lagi.");
+      if (isSupabaseConfigured) {
+        await supabase.auth.signOut();
+      }
+      setAuthUser(null);
+      setAccountOpen(false);
+      if (onSignedOut) {
+        onSignedOut();
+      } else if (typeof window !== "undefined") {
+        window.location.assign("/");
+      }
+    } catch {
+      showToast("Gagal keluar dari akun, coba lagi.");
+    } finally {
+      setSigningOut(false);
     }
+  }
+
+  function handleOpenAuth() {
+    setAccountOpen(false);
+    if (onOpenAuth) {
+      onOpenAuth();
+    } else if (typeof window !== "undefined") {
+      window.location.assign("/");
+    }
+  }
+
+  const userDisplayName =
+    authUser?.user_metadata?.full_name ||
+    authUser?.user_metadata?.name ||
+    authUser?.email?.split("@")[0] ||
+    "Pengguna";
+
+  const userAvatarUrl =
+    authUser?.user_metadata?.avatar_url ||
+    authUser?.user_metadata?.picture ||
+    "";
+
+  function handleDeleteHistory(e, id) {
+    e.stopPropagation();
+    e.preventDefault();
+    setRecentList(removeRecentReceipt(id));
   }
 
   // ---------- Turunan tampilan ----------
@@ -939,20 +1404,24 @@ export default function PatunginApp({ receiptId, initialState }) {
   const barState =
     screen === "items"
       ? {
-          hint: hasItems ? "" : "Tambah minimal 1 item untuk lanjut",
-          caption: `Total, ${items.length} item`,
+          hint: hasItems ? "" : "Tambah minimal 1 item",
+          caption: `${items.length} item · Lihat struk`,
           disabled: !hasItems,
-          cta: "Lanjut ke peserta",
+          cta: "Peserta",
           next: () => goStep(2),
         }
       : (() => {
           const reason =
             participants.length < 2
-              ? participants.length === 0 ? "Tambahkan minimal 2 peserta" : "Tambahkan 1 peserta lagi"
-              : splitMode === "itemized" && nUn > 0 ? `Tandai ${nUn} item lagi` : "";
+              ? participants.length === 0
+                ? "Tambah min. 2 peserta"
+                : "Tambah 1 peserta lagi"
+              : splitMode === "itemized" && nUn > 0
+                ? `Tandai ${nUn} item lagi`
+                : "";
           return {
             hint: reason,
-            caption: `Total, ${participants.length} orang`,
+            caption: `${participants.length} orang · Lihat struk`,
             disabled: !!reason,
             cta: "Lihat hasil",
             next: () => goStep(3),
@@ -960,161 +1429,343 @@ export default function PatunginApp({ receiptId, initialState }) {
         })();
 
   const peopleHint =
-    participants.length === 0 ? "Tambahkan minimal 2 orang."
-    : participants.length === 1 ? "Tambahkan 1 orang lagi."
-    : `${participants.length} peserta`;
-  const peopleHintCls = participants.length >= 2 ? "ok" : participants.length === 1 ? "warn" : "";
+    participants.length === 0
+      ? "Tambahkan minimal 2 orang."
+      : participants.length === 1
+        ? "Tambahkan 1 orang lagi."
+        : `${participants.length} peserta siap dibagi`;
+  const peopleHintCls =
+    participants.length >= 2 ? "ok" : participants.length === 1 ? "warn" : "";
 
   const nAssigned = items.length - nUn;
   const assignPct = items.length ? Math.round((nAssigned / items.length) * 100) : 0;
-
   const perEqual = participants.length ? Math.round(grandTotal / participants.length) : 0;
 
-  const saveText = saveStatus === "saving" ? "Menyimpan…" : saveStatus === "error" ? "Gagal menyimpan" : "Tersimpan";
+  const saveLabel =
+    saveStatus === "saving"
+      ? "Menyimpan"
+      : saveStatus === "error"
+        ? "Gagal simpan"
+        : saveStatus === "saved"
+          ? "Tersimpan"
+          : "Draft";
 
   // ==========================================
-  // Render
+  // Render (Mobile App Shell)
   // ==========================================
   return (
     <div className="pf">
-      {/* Input file untuk scan (disembunyikan, dipicu dari lembar scan) */}
-      <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={handleScanFile} style={{ display: "none" }} tabIndex={-1} aria-hidden="true" />
-      <input ref={galleryRef} type="file" accept="image/*" onChange={handleScanFile} style={{ display: "none" }} tabIndex={-1} aria-hidden="true" />
+      <div className={cx("app")}>
+        {/* Input file untuk scan */}
+        <input
+          ref={cameraRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={handleScanFile}
+          style={{ display: "none" }}
+          tabIndex={-1}
+          aria-hidden="true"
+        />
+        <input
+          ref={galleryRef}
+          type="file"
+          accept="image/*"
+          onChange={handleScanFile}
+          style={{ display: "none" }}
+          tabIndex={-1}
+          aria-hidden="true"
+        />
 
-      <header className={cx("top")}>
-        <Link href="/" className={cx("brand")} aria-label="Porsi, kembali ke beranda">
-          <Logo />
-        </Link>
-        <span className={cx("save", saveStatus === "saving" && "busy", saveStatus === "error" && "bad")} role="status">
-          {saveStatus === "error" ? <IcAlert /> : <IcCheck strokeWidth={2.6} />}
-          <span>{saveText}</span>
-        </span>
-        <button type="button" className={cx("btn-link")} onClick={copyLink}>
-          <IcLink />
-          Salin link
-        </button>
-      </header>
+        {/* Top App Bar */}
+        <header className={cx("top")}>
+          <button
+            type="button"
+            className={cx("brand")}
+            onClick={() => goStep(1)}
+            aria-label="Porsi, ke langkah pertama"
+          >
+            <Logo />
+          </button>
 
-      <nav className={cx("stepper")} aria-label="Langkah">
-        <ol>
-          {STEPS.map((st) => {
-            const cur = stepIndex === st.n;
-            const done = stepIndex > st.n;
-            const can = st.n === 1 || (st.n === 2 && hasItems) || (st.n === 3 && hasItems && ready2);
-            return (
-              <li key={st.n} className={cx("stp", cur && "cur", done && "done")}>
-                <button type="button" onClick={() => goStep(st.n)} disabled={!can} aria-current={cur ? "step" : undefined}>
-                  <span className={cx("dot")}>{done ? <IcCheck strokeWidth={3} /> : st.n}</span>
-                  {st.label}
-                </button>
-                {st.n < 3 && <span className={cx("ln", done && "done")} aria-hidden="true" />}
-              </li>
-            );
-          })}
-        </ol>
-      </nav>
+          <span
+            className={cx(
+              "save",
+              saveStatus === "saving" && "busy",
+              saveStatus === "error" && "bad",
+              saveStatus === "idle" && "idle"
+            )}
+            role="status"
+            title={saveLabel}
+          >
+            <span className={cx("save-dot")} aria-hidden="true" />
+            <span>{saveLabel}</span>
+          </span>
 
-      <div className={cx("shell")}>
-        <div className={cx("main")}>
-          <section className={cx("card")}>
+          <div className={cx("top-actions")}>
+            <button
+              type="button"
+              className={cx("top-ic", "mobile-only")}
+              onClick={() => setReceiptSheetOpen(true)}
+              aria-label="Lihat rincian struk"
+              title="Rincian struk"
+            >
+              <IcReceipt />
+              {items.length > 0 && <span className={cx("badge")}>{items.length}</span>}
+            </button>
+
+            <button
+              type="button"
+              className={cx("top-ic")}
+              onClick={() => setHistoryOpen(true)}
+              aria-label="Riwayat tagihan"
+              title="Riwayat"
+            >
+              <IcHistory />
+            </button>
+
+            <button
+              type="button"
+              className={cx("top-ic", "accent")}
+              onClick={copyLink}
+              disabled={copyingLink}
+              aria-label="Salin link tagihan"
+              title="Salin link"
+            >
+              <IcLink />
+            </button>
+
+            <button
+              type="button"
+              className={cx("top-ic", authUser && "top-user")}
+              onClick={() => setAccountOpen(true)}
+              aria-label={authUser ? `Akun ${userDisplayName}` : "Masuk atau daftar"}
+              title={authUser ? userDisplayName : "Akun"}
+            >
+              {authUser ? (
+                userAvatarUrl ? (
+                  <img
+                    src={userAvatarUrl}
+                    alt=""
+                    className={cx("top-av-img")}
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className={cx("top-av")}>{initials(userDisplayName)}</span>
+                )
+              ) : (
+                <IcUser />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Segmented Stepper */}
+        <nav className={cx("stepper")} aria-label="Langkah">
+          <ol>
+            {STEPS.map((st) => {
+              const cur = stepIndex === st.n;
+              const done = stepIndex > st.n;
+              const can =
+                st.n === 1 ||
+                (st.n === 2 && hasItems) ||
+                (st.n === 3 && hasItems && ready2);
+              return (
+                <li key={st.n} className={cx("stp", cur && "cur", done && "done")}>
+                  <button
+                    type="button"
+                    onClick={() => goStep(st.n)}
+                    disabled={!can}
+                    aria-current={cur ? "step" : undefined}
+                  >
+                    <span className={cx("dot")}>
+                      {done ? <IcCheck strokeWidth={3} /> : st.n}
+                    </span>
+                    <span>{st.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+
+        {/* Responsive Workspace: Main column + Desktop live receipt rail */}
+        <div className={cx("workspace")}>
+          <div className={cx("col-main")}>
+            {/* Scrollable Screen Body */}
+            <main className={cx("body")} ref={contentRef}>
+          <div className={cx("screen")} key={screen}>
             {/* ================= LANGKAH 1: STRUK ================= */}
             {screen === "items" && (
               <>
-                <h1 id="step-title" className={cx("h1")} tabIndex={-1}>Masukkan item struk</h1>
-                <p className={cx("sub")}>Foto struknya, atau ketik manual. Semua bisa dikoreksi nanti.</p>
-
-                <div className={cx("scan")}>
-                  <span className={cx("scan-ic")} aria-hidden="true"><IcCamera /></span>
-                  <div className={cx("scan-tx")}>
-                    <b>Scan foto struk</b>
-                    <span>Item dan harga terbaca otomatis.</span>
-                  </div>
-                  <button type="button" className={cx("btn", "btn-primary")} onClick={openScan}>Scan struk</button>
+                <div className={cx("head-block")}>
+                  <h1 id="step-title" className={cx("h1")} tabIndex={-1}>
+                    Isi daftar pesanan
+                  </h1>
+                  <p className={cx("sub")}>
+                    Foto struk biar otomatis terbaca, atau ketik manual di bawah.
+                  </p>
                 </div>
+
+                <button type="button" className={cx("scan")} onClick={openScan}>
+                  <span className={cx("scan-ic")} aria-hidden="true">
+                    <IcCamera />
+                  </span>
+                  <span className={cx("scan-tx")}>
+                    <b>Scan foto struk</b>
+                    <span>AI otomatis baca item &amp; harga</span>
+                  </span>
+                  <span className={cx("scan-go")} aria-hidden="true">
+                    <IcArrow />
+                  </span>
+                </button>
 
                 <div className={cx("or")}>atau ketik manual</div>
 
-                <form onSubmit={submitItem} noValidate>
+                <form className={cx("panel")} onSubmit={submitItem} noValidate>
                   <div className={cx("add-grid")}>
                     <div className={cx("g-name")}>
-                      <label className={cx("lbl")} htmlFor="f-name">Nama item</label>
+                      <label className={cx("lbl")} htmlFor="f-name">
+                        Nama item
+                      </label>
                       <div className={cx("field")}>
                         <input
-                          id="f-name" type="text" autoComplete="off" maxLength={40}
+                          id="f-name"
+                          type="text"
+                          autoComplete="off"
+                          maxLength={40}
                           placeholder="Contoh: Nasi goreng"
                           value={itemName}
-                          onChange={(e) => { setItemName(e.target.value); setItemError(""); }}
+                          onChange={(e) => {
+                            setItemName(e.target.value);
+                            setItemError("");
+                          }}
                         />
                       </div>
                     </div>
                     <div className={cx("g-price")}>
-                      <label className={cx("lbl")} htmlFor="f-price">Harga</label>
+                      <label className={cx("lbl")} htmlFor="f-price">
+                        Harga
+                      </label>
                       <div className={cx("field")}>
                         <span className={cx("aff")}>Rp</span>
                         <input
-                          id="f-price" type="text" inputMode="numeric" autoComplete="off" placeholder="0"
+                          id="f-price"
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          placeholder="0"
                           value={itemPrice ? num(parseInt(itemPrice, 10)) : ""}
-                          onChange={(e) => { setItemPrice(e.target.value.replace(/\D/g, "").slice(0, 9)); setItemError(""); }}
+                          onChange={(e) => {
+                            setItemPrice(e.target.value.replace(/\D/g, "").slice(0, 9));
+                            setItemError("");
+                          }}
                         />
                       </div>
                     </div>
                   </div>
                   {itemError && (
-                    <p className={cx("err")} role="alert"><IcAlert />{itemError}</p>
+                    <p className={cx("err")} role="alert">
+                      <IcAlert />
+                      {itemError}
+                    </p>
                   )}
                   <div className={cx("add-actions")}>
-                    <button type="submit" className={cx("btn", "btn-secondary")}>{editId ? "Simpan perubahan" : "Tambah item"}</button>
-                    {editId && <button type="button" className={cx("btn", "btn-ghost")} onClick={cancelEdit}>Batal</button>}
+                    <button type="submit" className={cx("btn", "btn-secondary")}>
+                      {editId ? "Simpan perubahan" : "+ Tambah item"}
+                    </button>
+                    {editId && (
+                      <button
+                        type="button"
+                        className={cx("btn", "btn-ghost")}
+                        onClick={cancelEdit}
+                      >
+                        Batal
+                      </button>
+                    )}
                   </div>
                 </form>
 
                 {scanBanner && (
                   <div className={cx("note")}>
                     <IcInfo />
-                    <p><b>Hasil scan perlu dicek.</b> Ketuk ikon pensil untuk mengoreksi nama atau harga.</p>
-                    <button type="button" className={cx("icon-btn")} aria-label="Tutup catatan" onClick={() => setScanBanner(false)}>
+                    <p>
+                      <b>Cek hasil scan.</b> Ketuk ikon pensil kalau ada nama atau harga yang
+                      perlu dikoreksi.
+                    </p>
+                    <button
+                      type="button"
+                      className={cx("icon-btn")}
+                      aria-label="Tutup catatan"
+                      onClick={() => setScanBanner(false)}
+                    >
                       <IcClose />
                     </button>
                   </div>
                 )}
 
                 {hasItems ? (
-                  <ul className={cx("items")} aria-label="Daftar item">
-                    {items.map((it) => (
-                      <li key={it.id} className={cx("it", editId === it.id && "editing")}>
-                        <span className={cx("it-n")}>
-                          {it.name}
-                          {scannedIds.has(it.id) && <span className={cx("tag")}>Dari scan</span>}
-                        </span>
-                        <span className={cx("it-a")}>{rp(it.price)}</span>
-                        <div className={cx("it-ctl")}>
+                  <div className={cx("section")}>
+                    <div className={cx("h-row")}>
+                      <h2 className={cx("h2")}>Daftar item</h2>
+                      <span className={cx("cnt")}>{items.length} item</span>
+                    </div>
+                    <ul className={cx("items")} aria-label="Daftar item">
+                      {items.map((it) => (
+                        <li key={it.id} className={cx("it", editId === it.id && "editing")}>
+                          <div className={cx("it-info")}>
+                            <span className={cx("it-n")}>
+                              {it.name}
+                              {scannedIds.has(it.id) && (
+                                <span className={cx("tag")}>Scan</span>
+                              )}
+                            </span>
+                            <span className={cx("it-a")}>{rp(it.price)}</span>
+                          </div>
                           <div className={cx("it-act")}>
-                            <button type="button" className={cx("icon-btn")} aria-label={`Ubah ${it.name}`} onClick={() => editItem(it.id)}>
+                            <button
+                              type="button"
+                              className={cx("icon-btn")}
+                              aria-label={`Ubah ${it.name}`}
+                              onClick={() => editItem(it.id)}
+                            >
                               <IcPencil />
                             </button>
-                            <button type="button" className={cx("icon-btn", "del")} aria-label={`Hapus ${it.name}`} onClick={() => removeItem(it.id)}>
+                            <button
+                              type="button"
+                              className={cx("icon-btn", "del")}
+                              aria-label={`Hapus ${it.name}`}
+                              onClick={() => removeItem(it.id)}
+                            >
                               <IcTrash />
                             </button>
                           </div>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 ) : (
                   <div className={cx("empty")}>
                     <IcReceipt />
                     <b>Belum ada item</b>
-                    <p>Scan struk atau tambah item di atas.</p>
+                    <p>Scan foto struk atau ketik pesanan pertama di atas.</p>
                   </div>
                 )}
 
                 <div className={cx("fees")}>
-                  <button type="button" className={cx("fees-h")} aria-expanded={feesOpen} onClick={() => setFeesOpen((o) => !o)}>
+                  <button
+                    type="button"
+                    className={cx("fees-h")}
+                    aria-expanded={feesOpen}
+                    onClick={() => setFeesOpen((o) => !o)}
+                  >
                     <span className={cx("fees-t")}>
                       <b>Pajak, service &amp; diskon</b>
                       <span>{feesSummary}</span>
                     </span>
-                    <span className={cx("chev", feesOpen && "open")}><IcChev /></span>
+                    <span className={cx("chev", feesOpen && "open")}>
+                      <IcChev />
+                    </span>
                   </button>
                   {feesOpen && (
                     <div>
@@ -1135,54 +1786,109 @@ export default function PatunginApp({ receiptId, initialState }) {
             {/* ================= LANGKAH 2: PESERTA ================= */}
             {screen === "assign" && (
               <>
-                <h1 id="step-title" className={cx("h1")} tabIndex={-1}>Siapa saja yang ikut?</h1>
-                <p className={cx("sub")}>Tambahkan peserta, lalu tandai siapa memesan apa.</p>
+                <div className={cx("head-block")}>
+                  <h1 id="step-title" className={cx("h1")} tabIndex={-1}>
+                    Siapa saja yang ikut?
+                  </h1>
+                  <p className={cx("sub")}>
+                    Tambahkan nama teman, lalu tandai siapa memesan apa.
+                  </p>
+                </div>
 
-                <section aria-labelledby="h-peserta">
-                  <h2 className={cx("h2")} id="h-peserta" style={{ marginBottom: 12 }}>Peserta</h2>
+                <section className={cx("panel")} aria-labelledby="h-peserta">
+                  <h2 className={cx("h2")} id="h-peserta" style={{ marginBottom: 10 }}>
+                    Peserta
+                  </h2>
                   <form className={cx("padd")} onSubmit={submitPerson} noValidate>
-                    <label className={cx("sr")} htmlFor="p-name">Nama peserta</label>
+                    <label className={cx("sr")} htmlFor="p-name">
+                      Nama peserta
+                    </label>
                     <div className={cx("field")}>
                       <input
-                        id="p-name" type="text" autoComplete="off" maxLength={16}
-                        placeholder="Nama peserta, misal Sari"
+                        id="p-name"
+                        type="text"
+                        autoComplete="off"
+                        maxLength={16}
+                        placeholder="Nama teman, misal Sari"
                         value={personName}
-                        onChange={(e) => { setPersonName(e.target.value); setPersonError(""); }}
+                        onChange={(e) => {
+                          setPersonName(e.target.value);
+                          setPersonError("");
+                        }}
                       />
                     </div>
-                    <button type="submit" className={cx("btn", "btn-secondary")}>Tambah</button>
+                    <button type="submit" className={cx("btn", "btn-secondary", "sm-btn")}>
+                      Tambah
+                    </button>
                   </form>
-                  {personError && <p className={cx("err")} role="alert"><IcAlert />{personError}</p>}
+                  {personError && (
+                    <p className={cx("err")} role="alert">
+                      <IcAlert />
+                      {personError}
+                    </p>
+                  )}
                   {participants.length > 0 && (
                     <ul className={cx("chips")} aria-label="Daftar peserta">
                       {participants.map((p, i) => (
                         <li key={p.id} className={cx("pchip")}>
-                          <span className={cx("av")} style={{ "--c": personColor(i), "--t": textOn(personColor(i)) }} aria-hidden="true">
+                          <span
+                            className={cx("av")}
+                            style={{
+                              "--c": personColor(i),
+                              "--t": textOn(personColor(i)),
+                            }}
+                            aria-hidden="true"
+                          >
                             {initials(p.name)}
                           </span>
                           {p.name}
-                          <button type="button" className={cx("icon-btn")} aria-label={`Keluarkan ${p.name}`} onClick={() => removeParticipant(p.id)}>
-                            <IcClose style={{ width: 16, height: 16 }} />
+                          <button
+                            type="button"
+                            className={cx("icon-btn")}
+                            aria-label={`Keluarkan ${p.name}`}
+                            onClick={() => removeParticipant(p.id)}
+                          >
+                            <IcClose style={{ width: 15, height: 15 }} />
                           </button>
                         </li>
                       ))}
                     </ul>
                   )}
-                  <p className={cx("hint", peopleHintCls)} aria-live="polite">{peopleHint}</p>
+                  <p className={cx("hint", peopleHintCls)} aria-live="polite">
+                    {peopleHint}
+                  </p>
                 </section>
 
                 <section className={cx("blk")} aria-labelledby="h-cara">
-                  <h2 className={cx("h2")} id="h-cara" style={{ marginBottom: 12 }}>Cara bagi tagihan</h2>
+                  <h2 className={cx("h2")} id="h-cara" style={{ marginBottom: 10 }}>
+                    Cara bagi tagihan
+                  </h2>
                   <div className={cx("modes")} role="radiogroup" aria-labelledby="h-cara">
-                    <button type="button" role="radio" aria-checked={splitMode === "itemized"} className={cx("mode", splitMode === "itemized" && "on")} onClick={() => setSplitMode("itemized")}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={splitMode === "itemized"}
+                      className={cx("mode", splitMode === "itemized" && "on")}
+                      onClick={() => setSplitMode("itemized")}
+                    >
                       <b>Sesuai pesanan</b>
-                      <span>Tiap orang bayar item yang dia pesan.</span>
-                      <span className={cx("ck")} aria-hidden="true"><IcCheck strokeWidth={3.2} /></span>
+                      <span>Bayar item masing-masing</span>
+                      <span className={cx("ck")} aria-hidden="true">
+                        <IcCheck strokeWidth={3.2} />
+                      </span>
                     </button>
-                    <button type="button" role="radio" aria-checked={splitMode === "equal"} className={cx("mode", splitMode === "equal" && "on")} onClick={() => setSplitMode("equal")}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={splitMode === "equal"}
+                      className={cx("mode", splitMode === "equal" && "on")}
+                      onClick={() => setSplitMode("equal")}
+                    >
                       <b>Bagi rata</b>
-                      <span>Total dibagi sama rata ke semua orang.</span>
-                      <span className={cx("ck")} aria-hidden="true"><IcCheck strokeWidth={3.2} /></span>
+                      <span>Total dibagi sama rata</span>
+                      <span className={cx("ck")} aria-hidden="true">
+                        <IcCheck strokeWidth={3.2} />
+                      </span>
                     </button>
                   </div>
                 </section>
@@ -1190,20 +1896,35 @@ export default function PatunginApp({ receiptId, initialState }) {
                 {splitMode === "itemized" && (
                   <section className={cx("blk")} aria-labelledby="h-siapa">
                     <div className={cx("h-row")}>
-                      <h2 className={cx("h2")} id="h-siapa">Siapa pesan apa?</h2>
-                      <span className={cx("cnt")}>{nAssigned} dari {items.length} item ditandai</span>
+                      <h2 className={cx("h2")} id="h-siapa">
+                        Siapa pesan apa?
+                      </h2>
+                      <span className={cx("cnt")}>
+                        {nAssigned}/{items.length} ditandai
+                      </span>
                     </div>
-                    <div className={cx("prog")} aria-hidden="true"><span style={{ width: `${assignPct}%` }} /></div>
+                    <div className={cx("prog")} aria-hidden="true">
+                      <span style={{ width: `${assignPct}%` }} />
+                    </div>
                     <ul className={cx("acs")}>
                       {items.map((it) => {
-                        const ids = [...(assignments[it.id] || [])].filter((id) => personIndex(id) >= 0);
+                        const ids = [...(assignments[it.id] || [])].filter(
+                          (id) => personIndex(id) >= 0
+                        );
                         const k = ids.length;
-                        const allOn = participants.length > 0 && participants.every((p) => ids.includes(p.id));
-                        const firstName = k === 1 ? participants[personIndex(ids[0])].name : "";
+                        const allOn =
+                          participants.length > 0 &&
+                          participants.every((p) => ids.includes(p.id));
+                        const firstName =
+                          k === 1 ? participants[personIndex(ids[0])].name : "";
                         const caption =
-                          k === 0 ? "Belum ada yang dipilih"
-                          : k === 1 ? `${firstName} membayar sendiri`
-                          : `Dibagi ${k} orang, ${it.price % k ? "sekitar " : ""}${rp(Math.round(it.price / k))} per orang`;
+                          k === 0
+                            ? "Belum ada yang dipilih"
+                            : k === 1
+                              ? `${firstName} bayar sendiri`
+                              : `Dibagi ${k} orang · ${it.price % k ? "~" : ""}${rp(
+                                  Math.round(it.price / k)
+                                )}/org`;
                         return (
                           <li key={it.id} className={cx("ac", k === 0 && "bad")}>
                             <div className={cx("ac-h")}>
@@ -1211,23 +1932,45 @@ export default function PatunginApp({ receiptId, initialState }) {
                               <span className={cx("ac-a")}>{rp(it.price)}</span>
                             </div>
                             {participants.length === 0 ? (
-                              <p className={cx("ac-none")}>Tambahkan peserta dulu untuk menandai item ini.</p>
+                              <p className={cx("ac-none")}>
+                                Tambahkan peserta dulu di atas.
+                              </p>
                             ) : (
-                              <div className={cx("pcs")} role="group" aria-label={`Siapa memesan ${it.name}`}>
-                                <button type="button" className={cx("pc2", "all", allOn && "on")} aria-pressed={allOn} onClick={() => toggleAll(it.id)}>
-                                  <IcUsers />Semua
+                              <div
+                                className={cx("pcs")}
+                                role="group"
+                                aria-label={`Siapa memesan ${it.name}`}
+                              >
+                                <button
+                                  type="button"
+                                  className={cx("pc2", "all", allOn && "on")}
+                                  aria-pressed={allOn}
+                                  onClick={() => toggleAll(it.id)}
+                                >
+                                  <IcUsers />
+                                  Semua
                                 </button>
                                 {participants.map((p, i) => {
                                   const on = ids.includes(p.id);
                                   return (
                                     <button
-                                      key={p.id} type="button"
+                                      key={p.id}
+                                      type="button"
                                       className={cx("pc2", on && "on")}
-                                      style={{ "--c": personColor(i), "--t": textOn(personColor(i)) }}
+                                      style={{
+                                        "--c": personColor(i),
+                                        "--t": textOn(personColor(i)),
+                                      }}
                                       aria-pressed={on}
                                       onClick={() => toggleAssignment(it.id, p.id)}
                                     >
-                                      <span className={cx("av")} style={{ width: 26, height: 26, fontSize: 12 }} aria-hidden="true">{initials(p.name)}</span>
+                                      <span
+                                        className={cx("av")}
+                                        style={{ width: 24, height: 24, fontSize: 11 }}
+                                        aria-hidden="true"
+                                      >
+                                        {initials(p.name)}
+                                      </span>
                                       {p.name}
                                       <IcCheck className="ck" strokeWidth={3.2} />
                                     </button>
@@ -1260,7 +2003,7 @@ export default function PatunginApp({ receiptId, initialState }) {
                     <b>{participants.length >= 2 ? `± ${rp(perEqual)}` : "Belum ada peserta"}</b>
                     <p>
                       {participants.length >= 2
-                        ? "per orang. Selisih beberapa rupiah dibagi adil supaya totalnya pas."
+                        ? "per orang. Selisih pembulatan dibagi adil supaya totalnya pas."
                         : "Tambahkan minimal 2 orang untuk melihat porsi masing-masing."}
                     </p>
                   </section>
@@ -1271,25 +2014,33 @@ export default function PatunginApp({ receiptId, initialState }) {
             {/* ================= LANGKAH 3: HASIL ================= */}
             {screen === "summary" && (
               <>
-                <h1 id="step-title" className={cx("h1")} tabIndex={-1}>Ringkasan pembayaran</h1>
-                <p className={cx("sub")}>
-                  {splitMode === "equal"
-                    ? "Total struk dibagi rata ke semua peserta."
-                    : "Pajak, service, dan diskon sudah dibagi sesuai porsi belanja masing-masing."}
-                </p>
+                <div className={cx("head-block")}>
+                  <h1 id="step-title" className={cx("h1")} tabIndex={-1}>
+                    Ringkasan tagihan
+                  </h1>
+                  <p className={cx("sub")}>
+                    {splitMode === "equal"
+                      ? "Total struk dibagi rata ke semua peserta."
+                      : "Pajak, service, dan diskon sudah dibagi sesuai porsi masing-masing."}
+                  </p>
+                </div>
 
-                <div className={cx("res-top")}>
-                  <div className={cx("donut")} style={{ background: donutBg }} aria-hidden="true">
+                <div className={cx("res-card")}>
+                  <div
+                    className={cx("donut")}
+                    style={{ background: donutBg }}
+                    aria-hidden="true"
+                  >
                     <span className={cx("donut-c")}>
                       <small>Total struk</small>
                       <b>{rp(grandTotal)}</b>
                     </span>
                   </div>
                   <div className={cx("res-meta")}>
-                    <span className={cx("big")}>Dibagi ke {participants.length} orang</span>
-                    <p>{splitMode === "equal" ? "Bagi rata" : "Sesuai pesanan"}. Total struk {rp(grandTotal)}.</p>
+                    <span className={cx("big")}>Dibagi {participants.length} orang</span>
                     <span className={cx("okline")}>
-                      <IcCheck strokeWidth={3} />Jumlah semua porsi cocok dengan struk
+                      <IcCheck strokeWidth={3} />
+                      Semua porsi pas dengan total
                     </span>
                   </div>
                 </div>
@@ -1299,21 +2050,36 @@ export default function PatunginApp({ receiptId, initialState }) {
                     const open = !!openRows[b.id];
                     return (
                       <li key={b.id} className={cx("pitem")}>
-                        <button type="button" className={cx("prow")} aria-expanded={open} onClick={() => setOpenRows((o) => ({ ...o, [b.id]: !o[b.id] }))}>
-                          <span className={cx("av", "lg")} style={{ "--c": b.color, "--t": b.textColor }} aria-hidden="true">{initials(b.name)}</span>
+                        <button
+                          type="button"
+                          className={cx("prow")}
+                          aria-expanded={open}
+                          onClick={() => setOpenRows((o) => ({ ...o, [b.id]: !o[b.id] }))}
+                        >
+                          <span
+                            className={cx("av", "lg")}
+                            style={{ "--c": b.color, "--t": b.textColor }}
+                            aria-hidden="true"
+                          >
+                            {initials(b.name)}
+                          </span>
                           <span className={cx("pn")}>
                             <b>{b.name}</b>
                             <small>{b.sub}</small>
                           </span>
                           <span className={cx("pamt")}>{rp(b.total)}</span>
-                          <span className={cx("chev", open && "open")}><IcChev /></span>
+                          <span className={cx("chev", open && "open")}>
+                            <IcChev />
+                          </span>
                         </button>
                         {open && (
                           <div className={cx("pdet")}>
                             {b.lines.map((l, i) => (
                               <div key={i} className={cx("dl", l.kind === "disc" && "minus")}>
                                 <span>{l.label}</span>
-                                <span>{l.kind === "disc" ? `-${rp(l.amount)}` : rp(l.amount)}</span>
+                                <span>
+                                  {l.kind === "disc" ? `-${rp(l.amount)}` : rp(l.amount)}
+                                </span>
                               </div>
                             ))}
                             <div className={cx("dl", "sum-l")}>
@@ -1327,172 +2093,633 @@ export default function PatunginApp({ receiptId, initialState }) {
                   })}
                 </ul>
 
-                <div className={cx("tot-card", "narrow-only")}>
+                <div className={cx("tot-card")}>
                   <div className={cx("sum")}>
                     {sumLines.map((l) => (
-                      <div key={l.label} className={cx(l.cls)}><span>{l.label}</span><span>{l.value}</span></div>
+                      <div key={l.label} className={cx(l.cls)}>
+                        <span>{l.label}</span>
+                        <span>{l.value}</span>
+                      </div>
                     ))}
                   </div>
-                  <div className={cx("tot")}><b>Total struk</b><span>{rp(grandTotal)}</span></div>
+                  <div className={cx("tot")}>
+                    <b>Total struk</b>
+                    <span>{rp(grandTotal)}</span>
+                  </div>
                 </div>
 
-                <div className={cx("share")}>
-                  <button type="button" className={cx("btn", "btn-primary")} onClick={shareReceipt} disabled={sharing}>
-                    <IcSend />{sharing ? "Menyiapkan struk..." : "Bagikan struk ke WhatsApp"}
+                {/* Info Transfer (opsional, tersimpan lokal) */}
+                <div className={cx("fees", "pay-box")}>
+                  <button
+                    type="button"
+                    className={cx("fees-h")}
+                    aria-expanded={paymentOpen}
+                    onClick={() => setPaymentOpen((o) => !o)}
+                  >
+                    <span className={cx("fees-t")}>
+                      <b>Info transfer</b>
+                      <span>{paymentSummary}</span>
+                    </span>
+                    <span className={cx("chev", paymentOpen && "open")}>
+                      <IcChev />
+                    </span>
                   </button>
-                  <a className={cx("btn", "btn-secondary")} href={`https://wa.me/?text=${encodeURIComponent(waText)}`} target="_blank" rel="noopener noreferrer">
-                    Kirim sebagai teks
+                  {paymentOpen && (
+                    <div className={cx("pay-body")}>
+                      <div className={cx("presets")} style={{ marginTop: 0, marginBottom: 12 }}>
+                        {PAYMENT_PRESETS.map((bank) => {
+                          const on = payment.method.trim().toLowerCase() === bank.toLowerCase();
+                          return (
+                            <button
+                              key={bank}
+                              type="button"
+                              className={cx("pre", on && "on")}
+                              aria-pressed={on}
+                              onClick={() => updatePayment({ method: on ? "" : bank })}
+                            >
+                              {bank}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className={cx("pay-grid")}>
+                        <div>
+                          <label className={cx("lbl")} htmlFor="pay-method">
+                            Bank / E-Wallet
+                          </label>
+                          <div className={cx("field")}>
+                            <input
+                              id="pay-method"
+                              type="text"
+                              autoComplete="off"
+                              maxLength={24}
+                              placeholder="Misal: BCA / GoPay"
+                              value={payment.method}
+                              onChange={(e) => updatePayment({ method: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className={cx("lbl")} htmlFor="pay-account">
+                            No. Rekening / HP
+                          </label>
+                          <div className={cx("field")}>
+                            <input
+                              id="pay-account"
+                              type="text"
+                              inputMode="tel"
+                              autoComplete="off"
+                              maxLength={30}
+                              placeholder="Misal: 1234567890"
+                              value={payment.account}
+                              onChange={(e) => updatePayment({ account: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                        <div className={cx("pay-full")}>
+                          <label className={cx("lbl")} htmlFor="pay-holder">
+                            Atas nama
+                          </label>
+                          <div className={cx("field")}>
+                            <input
+                              id="pay-holder"
+                              type="text"
+                              autoComplete="off"
+                              maxLength={32}
+                              placeholder="Misal: Budi Santoso"
+                              value={payment.holder}
+                              onChange={(e) => updatePayment({ holder: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                      <div className={cx("pay-foot")}>
+                        <small>Tersimpan di perangkat ini untuk tagihan berikutnya.</small>
+                        {activePayment && (
+                          <div className={cx("pay-acts")}>
+                            {activePayment.account && (
+                              <button
+                                type="button"
+                                className={cx("linkbtn")}
+                                onClick={copyAccount}
+                              >
+                                Salin nomor
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={cx("linkbtn", "pay-clear")}
+                              onClick={() => updatePayment({ method: "", account: "", holder: "" })}
+                            >
+                              Hapus
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className={cx("share-alt")}>
+                  <a
+                    className={cx("btn", "btn-secondary")}
+                    href={`https://wa.me/?text=${encodeURIComponent(waText)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Kirim teks WA
                   </a>
-                  <button type="button" className={cx("btn", "btn-secondary")} onClick={copySummary}>
-                    <IcCopy />Salin struk
+                  <button
+                    type="button"
+                    className={cx("btn", "btn-secondary")}
+                    onClick={copySummary}
+                  >
+                    <IcCopy />
+                    Salin teks
                   </button>
                 </div>
-                <div style={{ marginTop: 12 }}>
-                  <button type="button" className={cx("linkbtn")} aria-expanded={previewOpen} onClick={() => setPreviewOpen((o) => !o)}>
+
+                <div style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className={cx("linkbtn")}
+                    aria-expanded={previewOpen}
+                    onClick={() => setPreviewOpen((o) => !o)}
+                  >
                     {previewOpen ? "Sembunyikan pratinjau pesan" : "Lihat pratinjau pesan"}
                   </button>
                   {previewOpen && <pre className={cx("msg")}>{summaryText}</pre>}
                 </div>
 
                 <div className={cx("foot-actions")}>
-                  <button type="button" className={cx("btn", "btn-ghost")} onClick={() => goStep(2)}>
-                    <IcBack />Ubah pesanan
+                  <button
+                    type="button"
+                    className={cx("btn", "btn-ghost")}
+                    onClick={() => goStep(2)}
+                  >
+                    <IcBack />
+                    Ubah pesanan
                   </button>
-                  <button type="button" className={cx("btn", "btn-ghost", confirmReset && "danger")} onClick={startNewReceipt}>
-                    <IcReset />{confirmReset ? "Ketuk lagi untuk mulai baru" : "Hitung struk baru"}
+                  <button
+                    type="button"
+                    className={cx("btn", "btn-ghost", confirmReset && "danger")}
+                    onClick={startNewReceipt}
+                  >
+                    <IcReset />
+                    {confirmReset ? "Ketuk lagi untuk baru" : "Tagihan baru"}
                   </button>
                 </div>
               </>
             )}
-          </section>
+          </div>
+        </main>
 
-          {/* Bilah bawah: total berjalan + tombol lanjut */}
-          {screen !== "summary" && (
-            <div className={cx("bar", screen === "assign" && "has-back")}>
+        {/* Sticky Bottom Bar (Thumb-zone navigation) */}
+        <footer className={cx("bar", screen === "assign" && "has-back")}>
+          {screen !== "summary" ? (
+            <>
               {screen === "assign" && (
-                <button type="button" className={cx("btn", "btn-ghost", "bar-back")} aria-label="Kembali ke langkah sebelumnya" onClick={() => goStep(1)}>
-                  <IcBack /><span>Kembali</span>
+                <button
+                  type="button"
+                  className={cx("btn", "btn-ghost", "bar-back")}
+                  aria-label="Kembali ke langkah sebelumnya"
+                  onClick={() => goStep(1)}
+                >
+                  <IcBack />
                 </button>
               )}
-              <div className={cx("bar-txt")} aria-live="polite">
+              <button
+                type="button"
+                className={cx("bar-txt")}
+                onClick={() => hasItems && setReceiptSheetOpen(true)}
+                aria-label="Buka rincian struk"
+              >
                 {barState.hint ? (
-                  <span className={cx("bar-hint")}><IcAlert />{barState.hint}</span>
+                  <span className={cx("bar-hint")}>
+                    <IcAlert />
+                    {barState.hint}
+                  </span>
                 ) : (
                   <>
                     <span className={cx("bar-cap")}>{barState.caption}</span>
                     <span className={cx("bar-val")}>{rp(grandTotal)}</span>
                   </>
                 )}
-              </div>
-              <button type="button" className={cx("btn", "btn-primary")} disabled={barState.disabled} onClick={barState.next}>
-                {barState.cta}<IcArrow />
               </button>
-            </div>
-          )}
-        </div>
-
-        {/* Struk di samping (hanya layar lebar) */}
-        <aside className={cx("rail")} aria-label="Rincian struk">
-          <div className={cx("rc")}>
-            <div className={cx("rc-head")}>
-              <b>Struk</b>
-              <span>{hasItems ? `${items.length} item` : "Kosong"}</span>
-            </div>
-            {hasItems ? (
-              <ul className={cx("rc-list")}>
-                {items.map((it) => (
-                  <li key={it.id}>
-                    <span className={cx("rc-n")}>{it.name}</span>
-                    <span className={cx("rc-a")}>{num(it.price)}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className={cx("rc-empty")}>Item yang kamu tambahkan muncul di sini.</p>
-            )}
-            <div className={cx("sum")}>
-              {sumLines.map((l) => (
-                <div key={l.label} className={cx(l.cls)}><span>{l.label}</span><span>{l.value}</span></div>
-              ))}
-            </div>
-            <div className={cx("tot")}><b>Total</b><span>{rp(grandTotal)}</span></div>
-          </div>
-        </aside>
-      </div>
-
-      {toast && (
-        <div className={cx("toast", screen === "summary" && "low")} role="status">
-          <span>{toast.msg}</span>
-          {toast.action && (
+              <button
+                type="button"
+                className={cx("btn", "btn-primary", "bar-cta")}
+                disabled={barState.disabled}
+                onClick={barState.next}
+              >
+                {barState.cta}
+                <IcArrow />
+              </button>
+            </>
+          ) : (
             <button
               type="button"
-              onClick={() => {
-                const undo = undoRef.current;
-                undoRef.current = null;
-                setToast(null);
-                if (undo) undo();
-              }}
+              className={cx("btn", "btn-primary", "bar-full")}
+              onClick={shareReceipt}
+              disabled={sharing}
             >
-              {toast.action}
+              <IcSend />
+              {sharing ? "Menyiapkan gambar struk..." : "Bagikan struk ke WhatsApp"}
             </button>
           )}
-        </div>
-      )}
+        </footer>
+          </div>
 
-      {/* Lembar scan struk */}
-      {scan && (
-        <div className={cx("scrim")} onKeyDown={(e) => { if (e.key === "Escape" && scan === "choose") closeScan(); }}>
-          <div className={cx("sheet")} role="dialog" aria-modal="true" aria-labelledby="scan-title">
-            {scan === "choose" && (
-              <>
-                <h2 id="scan-title">Scan foto struk</h2>
-                <p>Pastikan seluruh struk terlihat dan tidak buram.</p>
-                <div className={cx("vf")} aria-hidden="true">
-                  <span className={cx("corner", "tl")} /><span className={cx("corner", "tr")} />
-                  <span className={cx("corner", "bl")} /><span className={cx("corner", "br")} />
-                  <div className={cx("bar-l", "l")} /><div className={cx("bar-l", "m")} />
-                  <div className={cx("bar-l", "l")} /><div className={cx("bar-l", "s")} />
-                </div>
-                {scanError && <p className={cx("err", "scan-err")} role="alert"><IcAlert />{scanError}</p>}
-                <div className={cx("sheet-act")}>
-                  <button type="button" id="scan-primary" className={cx("btn", "btn-primary")} onClick={() => cameraRef.current?.click()}>
-                    <IcCamera />Ambil foto
-                  </button>
-                  <button type="button" className={cx("btn", "btn-secondary")} onClick={() => galleryRef.current?.click()}>
-                    <IcImage />Pilih dari galeri
-                  </button>
-                  <button type="button" className={cx("btn", "btn-ghost")} onClick={closeScan}>Batal</button>
-                </div>
-                <small>Foto dikirim ke layanan AI untuk dibaca. Hasilnya bisa kamu koreksi.</small>
-              </>
+          {/* Live Receipt Rail (desktop >= 960px) */}
+          <aside className={cx("rail")} aria-label="Rincian struk">
+            <div className={cx("rc", "rc-rail")}>
+              <div className={cx("rc-head")}>
+                <b>Struk</b>
+                <span>{hasItems ? `${items.length} item` : "Kosong"}</span>
+              </div>
+              {hasItems ? (
+                <ul className={cx("rc-list")}>
+                  {items.map((it) => (
+                    <li key={it.id}>
+                      <span className={cx("rc-n")}>{it.name}</span>
+                      <span className={cx("rc-a")}>{num(it.price)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className={cx("rc-empty")}>
+                  Item yang kamu tambahkan muncul di sini secara langsung.
+                </p>
+              )}
+              <div className={cx("sum")}>
+                {sumLines.map((l) => (
+                  <div key={l.label} className={cx(l.cls)}>
+                    <span>{l.label}</span>
+                    <span>{l.value}</span>
+                  </div>
+                ))}
+              </div>
+              <div className={cx("tot")}>
+                <b>Total</b>
+                <span>{rp(grandTotal)}</span>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        {/* Toast */}
+        {toast && (
+          <div className={cx("toast")} role="status">
+            <span>{toast.msg}</span>
+            {toast.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  const undo = undoRef.current;
+                  undoRef.current = null;
+                  setToast(null);
+                  if (undo) undo();
+                }}
+              >
+                {toast.action}
+              </button>
             )}
-            {scan === "busy" && (
-              <>
-                <h2 id="scan-title">Membaca struk…</h2>
-                <p>Sebentar ya, jangan tutup halaman ini.</p>
-                <div className={cx("vf")} aria-hidden="true">
-                  <span className={cx("corner", "tl")} /><span className={cx("corner", "tr")} />
-                  <span className={cx("corner", "bl")} /><span className={cx("corner", "br")} />
-                  <div className={cx("bar-l", "l")} /><div className={cx("bar-l", "m")} />
-                  <div className={cx("bar-l", "l")} /><div className={cx("bar-l", "s")} />
-                  <span className={cx("beam")} />
+          </div>
+        )}
+
+        {/* Bottom Sheet: Rincian Struk */}
+        {receiptSheetOpen && (
+          <div
+            className={cx("scrim")}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setReceiptSheetOpen(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setReceiptSheetOpen(false);
+            }}
+          >
+            <div
+              className={cx("sheet")}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="rc-sheet-title"
+            >
+              <div className={cx("handle")} aria-hidden="true" />
+              <div className={cx("sheet-hd")}>
+                <h2 id="rc-sheet-title">Rincian struk</h2>
+                <button
+                  type="button"
+                  className={cx("icon-btn")}
+                  aria-label="Tutup rincian struk"
+                  onClick={() => setReceiptSheetOpen(false)}
+                >
+                  <IcClose />
+                </button>
+              </div>
+              <div className={cx("rc")}>
+                <div className={cx("rc-head")}>
+                  <b>Struk</b>
+                  <span>{hasItems ? `${items.length} item` : "Kosong"}</span>
                 </div>
-                <ul className={cx("pg")} aria-live="polite">
-                  {SCAN_LABELS.map((label, i) => {
-                    const done = scanStep > i;
+                {hasItems ? (
+                  <ul className={cx("rc-list")}>
+                    {items.map((it) => (
+                      <li key={it.id}>
+                        <span className={cx("rc-n")}>{it.name}</span>
+                        <span className={cx("rc-a")}>{num(it.price)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className={cx("rc-empty")}>
+                    Belum ada item. Tambah item dulu untuk melihat pratinjau struk.
+                  </p>
+                )}
+                <div className={cx("sum")}>
+                  {sumLines.map((l) => (
+                    <div key={l.label} className={cx(l.cls)}>
+                      <span>{l.label}</span>
+                      <span>{l.value}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className={cx("tot")}>
+                  <b>Total</b>
+                  <span>{rp(grandTotal)}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Bottom Sheet: Riwayat Tagihan */}
+        {historyOpen && (
+          <div
+            className={cx("scrim")}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setHistoryOpen(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setHistoryOpen(false);
+            }}
+          >
+            <div
+              className={cx("sheet")}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="hist-title"
+            >
+              <div className={cx("handle")} aria-hidden="true" />
+              <div className={cx("sheet-hd")}>
+                <h2 id="hist-title">Tagihan terakhir</h2>
+                <button
+                  type="button"
+                  className={cx("icon-btn")}
+                  aria-label="Tutup riwayat"
+                  onClick={() => setHistoryOpen(false)}
+                >
+                  <IcClose />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className={cx("btn", "btn-primary", "hist-new")}
+                onClick={resetToFreshBill}
+              >
+                <IcPlus />
+                Buat tagihan baru
+              </button>
+
+              {recentList.length > 0 ? (
+                <ul className={cx("hist-list")}>
+                  {recentList.map((r) => {
+                    const isCurrent = r.id === activeReceiptId;
                     return (
-                      <li key={label} className={cx(done ? "done" : scanStep === i ? "now" : "")}>
-                        <span className={cx("st")}>{done && <IcCheck strokeWidth={4} />}</span>
-                        {label}
+                      <li key={r.id} className={cx("hist-item", isCurrent && "cur")}>
+                        <a
+                          href={`/r/${r.id}`}
+                          className={cx("hist-link")}
+                          onClick={() => setHistoryOpen(false)}
+                        >
+                          <div className={cx("hist-main")}>
+                            <b>
+                              {r.preview || "Tagihan tanpa nama"}
+                              {isCurrent && <span className={cx("tag")}>Aktif</span>}
+                            </b>
+                            <span>
+                              {r.itemCount} item · {r.participantCount} orang ·{" "}
+                              {formatRelativeTime(r.updatedAt)}
+                            </span>
+                          </div>
+                          <span className={cx("hist-amt")}>{rp(r.grandTotal)}</span>
+                        </a>
+                        <button
+                          type="button"
+                          className={cx("icon-btn", "del")}
+                          aria-label="Hapus dari riwayat"
+                          onClick={(e) => handleDeleteHistory(e, r.id)}
+                        >
+                          <IcTrash />
+                        </button>
                       </li>
                     );
                   })}
                 </ul>
-              </>
-            )}
+              ) : (
+                <p className={cx("hist-empty")}>
+                  Belum ada riwayat tagihan di perangkat ini.
+                </p>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+
+        {/* Bottom Sheet: Akun */}
+        {accountOpen && (
+          <div
+            className={cx("scrim")}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setAccountOpen(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setAccountOpen(false);
+            }}
+          >
+            <div
+              className={cx("sheet")}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="acc-title"
+            >
+              <div className={cx("handle")} aria-hidden="true" />
+              <div className={cx("sheet-hd")}>
+                <h2 id="acc-title">Akun</h2>
+                <button
+                  type="button"
+                  className={cx("icon-btn")}
+                  aria-label="Tutup menu akun"
+                  onClick={() => setAccountOpen(false)}
+                >
+                  <IcClose />
+                </button>
+              </div>
+
+              {authUser ? (
+                <div className={cx("acc-box")}>
+                  <div className={cx("acc-row")}>
+                    {userAvatarUrl ? (
+                      <img
+                        src={userAvatarUrl}
+                        alt=""
+                        className={cx("acc-av-img")}
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <span className={cx("acc-av")} aria-hidden="true">
+                        {initials(userDisplayName)}
+                      </span>
+                    )}
+                    <div className={cx("acc-meta")}>
+                      <b>{userDisplayName}</b>
+                      <span>{authUser.email}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={cx("btn", "btn-secondary", "acc-logout")}
+                    onClick={handleSignOut}
+                    disabled={signingOut}
+                  >
+                    <IcLogout />
+                    {signingOut ? "Keluar..." : "Keluar dari akun"}
+                  </button>
+                </div>
+              ) : (
+                <div className={cx("acc-box")}>
+                  <p className={cx("acc-guest")}>
+                    Kamu sedang memakai Porsi sebagai tamu. Masuk atau daftar untuk
+                    mengelola akunmu.
+                  </p>
+                  <button
+                    type="button"
+                    className={cx("btn", "btn-primary", "acc-login")}
+                    onClick={handleOpenAuth}
+                  >
+                    Masuk / Daftar
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Bottom Sheet: Scan Struk */}
+        {scan && (
+          <div
+            className={cx("scrim")}
+            onClick={(e) => {
+              if (e.target === e.currentTarget && scan === "choose") closeScan();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && scan === "choose") closeScan();
+            }}
+          >
+            <div
+              className={cx("sheet")}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="scan-title"
+            >
+              <div className={cx("handle")} aria-hidden="true" />
+              {scan === "choose" && (
+                <>
+                  <h2 id="scan-title">Scan foto struk</h2>
+                  <p>Pastikan seluruh struk terlihat jelas dan tidak buram.</p>
+                  <div className={cx("vf")} aria-hidden="true">
+                    <span className={cx("corner", "tl")} />
+                    <span className={cx("corner", "tr")} />
+                    <span className={cx("corner", "bl")} />
+                    <span className={cx("corner", "br")} />
+                    <div className={cx("bar-l", "l")} />
+                    <div className={cx("bar-l", "m")} />
+                    <div className={cx("bar-l", "l")} />
+                    <div className={cx("bar-l", "s")} />
+                  </div>
+                  {scanError && (
+                    <p className={cx("err", "scan-err")} role="alert">
+                      <IcAlert />
+                      {scanError}
+                    </p>
+                  )}
+                  <div className={cx("sheet-act")}>
+                    <button
+                      type="button"
+                      id="scan-primary"
+                      className={cx("btn", "btn-primary")}
+                      onClick={() => cameraRef.current?.click()}
+                    >
+                      <IcCamera />
+                      Ambil foto
+                    </button>
+                    <button
+                      type="button"
+                      className={cx("btn", "btn-secondary")}
+                      onClick={() => galleryRef.current?.click()}
+                    >
+                      <IcImage />
+                      Pilih dari galeri
+                    </button>
+                    <button
+                      type="button"
+                      className={cx("btn", "btn-ghost")}
+                      onClick={closeScan}
+                    >
+                      Batal
+                    </button>
+                  </div>
+                  <small>
+                    Foto dikirim ke layanan AI untuk dibaca. Hasilnya bisa kamu koreksi.
+                  </small>
+                </>
+              )}
+              {scan === "busy" && (
+                <>
+                  <h2 id="scan-title">Membaca struk…</h2>
+                  <p>Sebentar ya, jangan tutup halaman ini.</p>
+                  <div className={cx("vf")} aria-hidden="true">
+                    <span className={cx("corner", "tl")} />
+                    <span className={cx("corner", "tr")} />
+                    <span className={cx("corner", "bl")} />
+                    <span className={cx("corner", "br")} />
+                    <div className={cx("bar-l", "l")} />
+                    <div className={cx("bar-l", "m")} />
+                    <div className={cx("bar-l", "l")} />
+                    <div className={cx("bar-l", "s")} />
+                    <span className={cx("beam")} />
+                  </div>
+                  <ul className={cx("pg")} aria-live="polite">
+                    {SCAN_LABELS.map((label, i) => {
+                      const done = scanStep > i;
+                      return (
+                        <li
+                          key={label}
+                          className={cx(done ? "done" : scanStep === i ? "now" : "")}
+                        >
+                          <span className={cx("st")}>
+                            {done && <IcCheck strokeWidth={4} />}
+                          </span>
+                          {label}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

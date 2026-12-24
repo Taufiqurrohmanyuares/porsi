@@ -16,7 +16,7 @@ function readAsDataUrl(file) {
   });
 }
 
-export async function compressToDataUrl(file, maxSide = 2000, quality = 0.85) {
+export async function compressToDataUrl(file, maxSide = 1400, quality = 0.82) {
   try {
     // createImageBitmap otomatis memutar foto sesuai orientasi EXIF di browser modern.
     const bmp = await createImageBitmap(file);
