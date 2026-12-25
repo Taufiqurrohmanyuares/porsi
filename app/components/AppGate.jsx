@@ -6,8 +6,8 @@ import SplashScreen from "./SplashScreen";
 import AuthScreen from "./AuthScreen";
 import PatunginApp from "./PatunginApp";
 
-const SPLASH_MIN_MS = 1650;
-const SPLASH_FADE_MS = 280;
+const SPLASH_MIN_MS = 1850;
+const SPLASH_FADE_MS = 420;
 
 function readOAuthParams() {
   if (typeof window === "undefined") {
