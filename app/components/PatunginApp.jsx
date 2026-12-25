@@ -11,6 +11,7 @@ import {
   removeRecentReceipt,
 } from "../lib/recentReceipts";
 import { supabase, isSupabaseConfigured } from "../lib/supabaseClient";
+import { useRealtimeReceipt } from "../lib/useRealtimeReceipt";
 import "../porsi.css";
 
 // ==========================================
@@ -450,6 +451,7 @@ export default function PatunginApp({
 
   // Status lunas per peserta (disimpan lokal per tagihan)
   const [paidIds, setPaidIds] = useState(() => new Set());
+  const [liveNotice, setLiveNotice] = useState("");
 
   // UI & bottom sheets
   const [feesOpen, setFeesOpen] = useState(false);
@@ -551,8 +553,10 @@ export default function PatunginApp({
   const togglePaid = useCallback((participantId) => {
     setPaidIds((prev) => {
       const next = new Set(prev);
-      if (next.has(participantId)) next.delete(participantId);
-      else next.add(participantId);
+      const nextPaid = !next.has(participantId);
+      if (nextPaid) next.add(participantId);
+      else next.delete(participantId);
+      broadcastRef.current?.("toggle_paid", { participantId, paid: nextPaid });
       if (typeof window !== "undefined" && activeReceiptIdRef.current) {
         try {
           window.localStorage.setItem(
@@ -602,6 +606,179 @@ export default function PatunginApp({
       // abaikan
     }
   }, []);
+
+  const userDisplayName =
+    authUser?.user_metadata?.full_name ||
+    authUser?.user_metadata?.name ||
+    authUser?.email?.split("@")[0] ||
+    "";
+
+  // ---------- Realtime Collaboration (Canva-style Broadcast + Presence) ----------
+  const broadcastRef = useRef(null);
+
+  const flashLiveNotice = useCallback((text) => {
+    clearTimeout(timers.current.live);
+    setLiveNotice(text);
+    timers.current.live = setTimeout(() => setLiveNotice(""), 2400);
+  }, []);
+
+  const handleRemoteOp = useCallback(
+    ({ type, data, senderName }) => {
+      const who = senderName || "Teman";
+      skipNextSaveRef.current = true;
+
+      switch (type) {
+        case "toggle_assignment": {
+          const { itemId, participantId, checked } = data || {};
+          if (!itemId || !participantId) return;
+          setAssignments((prev) => {
+            const set = new Set(prev[itemId] || []);
+            if (checked) set.add(participantId);
+            else set.delete(participantId);
+            return { ...prev, [itemId]: set };
+          });
+          flashLiveNotice(`${who} menandai pesanan`);
+          break;
+        }
+        case "set_item_assignees": {
+          const { itemId, participantIds } = data || {};
+          if (!itemId || !Array.isArray(participantIds)) return;
+          setAssignments((prev) => ({ ...prev, [itemId]: new Set(participantIds) }));
+          flashLiveNotice(`${who} memperbarui pesanan`);
+          break;
+        }
+        case "assign_rest": {
+          const { itemIds, participantIds } = data || {};
+          if (!Array.isArray(itemIds) || !Array.isArray(participantIds)) return;
+          setAssignments((prev) => {
+            const next = { ...prev };
+            itemIds.forEach((id) => {
+              next[id] = new Set(participantIds);
+            });
+            return next;
+          });
+          flashLiveNotice(`${who} menandai item sisa`);
+          break;
+        }
+        case "add_item": {
+          const { item, assignees } = data || {};
+          if (!item?.id) return;
+          setItems((prev) => (prev.some((i) => i.id === item.id) ? prev : [...prev, item]));
+          setAssignments((prev) => ({
+            ...prev,
+            [item.id]: new Set(Array.isArray(assignees) ? assignees : []),
+          }));
+          flashLiveNotice(`${who} menambah ${item.name}`);
+          break;
+        }
+        case "add_items_batch": {
+          const batch = data?.items;
+          if (!Array.isArray(batch) || !batch.length) return;
+          setItems((prev) => {
+            const ids = new Set(prev.map((i) => i.id));
+            return [...prev, ...batch.filter((i) => i?.id && !ids.has(i.id))];
+          });
+          setAssignments((prev) => {
+            const next = { ...prev };
+            batch.forEach((i) => {
+              if (i?.id && !next[i.id]) next[i.id] = new Set();
+            });
+            return next;
+          });
+          flashLiveNotice(`${who} memindai ${batch.length} item`);
+          break;
+        }
+        case "update_item": {
+          const { item } = data || {};
+          if (!item?.id) return;
+          setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, ...item } : it)));
+          flashLiveNotice(`${who} mengubah ${item.name}`);
+          break;
+        }
+        case "remove_item": {
+          const { itemId } = data || {};
+          if (!itemId) return;
+          setItems((prev) => prev.filter((it) => it.id !== itemId));
+          setAssignments((prev) => {
+            const next = { ...prev };
+            delete next[itemId];
+            return next;
+          });
+          flashLiveNotice(`${who} menghapus 1 item`);
+          break;
+        }
+        case "add_participant": {
+          const { participant } = data || {};
+          if (!participant?.id) return;
+          setParticipants((prev) =>
+            prev.some((p) => p.id === participant.id) ? prev : [...prev, participant]
+          );
+          flashLiveNotice(`${who} menambah ${participant.name}`);
+          break;
+        }
+        case "remove_participant": {
+          const { participantId } = data || {};
+          if (!participantId) return;
+          setParticipants((prev) => prev.filter((p) => p.id !== participantId));
+          setAssignments((prev) => {
+            const next = {};
+            for (const [itemId, set] of Object.entries(prev)) {
+              const s = new Set(set);
+              s.delete(participantId);
+              next[itemId] = s;
+            }
+            return next;
+          });
+          flashLiveNotice(`${who} mengeluarkan peserta`);
+          break;
+        }
+        case "set_fee": {
+          const { key, mode, value } = data || {};
+          if (key === "tax") {
+            if (mode) setTaxMode(mode);
+            if (typeof value === "number") setTaxValue(value);
+          } else if (key === "svc") {
+            if (mode) setServiceMode(mode);
+            if (typeof value === "number") setServiceValue(value);
+          } else if (key === "disc") {
+            if (mode) setDiscountMode(mode);
+            if (typeof value === "number") setDiscountAmount(value);
+          }
+          flashLiveNotice(`${who} mengubah biaya tambahan`);
+          break;
+        }
+        case "set_split_mode": {
+          if (data?.splitMode === "itemized" || data?.splitMode === "equal") {
+            setSplitMode(data.splitMode);
+            flashLiveNotice(`${who} mengubah cara bagi`);
+          }
+          break;
+        }
+        case "toggle_paid": {
+          const { participantId, paid } = data || {};
+          if (!participantId) return;
+          setPaidIds((prev) => {
+            const next = new Set(prev);
+            if (paid) next.add(participantId);
+            else next.delete(participantId);
+            return next;
+          });
+          flashLiveNotice(`${who} memperbarui status bayar`);
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [flashLiveNotice]
+  );
+
+  const { peers, broadcast } = useRealtimeReceipt({
+    receiptId: activeReceiptId,
+    displayName: userDisplayName || "Teman",
+    onRemoteOp: handleRemoteOp,
+  });
+  broadcastRef.current = broadcast;
 
   const showToast = useCallback((msg, actionLabel, undo) => {
     clearTimeout(timers.current.toast);
@@ -1044,6 +1221,7 @@ export default function PatunginApp({
     const price = !editId ? unitPrice * qty : unitPrice;
 
     if (editId) {
+      const updated = { id: editId, name, price };
       setItems((prev) =>
         prev.map((it) => (it.id === editId ? { ...it, name, price } : it))
       );
@@ -1052,10 +1230,13 @@ export default function PatunginApp({
         next.delete(editId);
         return next;
       });
+      broadcast("update_item", { item: updated });
     } else {
       const id = crypto.randomUUID();
-      setItems((prev) => [...prev, { id, name, price }]);
+      const created = { id, name, price };
+      setItems((prev) => [...prev, created]);
       setAssignments((prev) => ({ ...prev, [id]: new Set() }));
+      broadcast("add_item", { item: created, assignees: [] });
     }
     setItemName("");
     setItemPrice("");
@@ -1102,6 +1283,7 @@ export default function PatunginApp({
       return next;
     });
     if (editId === id) cancelEdit();
+    broadcast("remove_item", { itemId: id });
     showToast(`"${removed.name}" dihapus.`, "Urungkan", () => {
       setItems((prev) => {
         const list = prev.slice();
@@ -1109,6 +1291,7 @@ export default function PatunginApp({
         return list;
       });
       setAssignments((prev) => ({ ...prev, [id]: removedAssign || new Set() }));
+      broadcast("add_item", { item: removed, assignees: [...(removedAssign || [])] });
     });
   }
 
@@ -1134,6 +1317,18 @@ export default function PatunginApp({
     if (f.mode === mode) return;
     f.setMode(mode);
     f.setValue(0);
+    broadcast("set_fee", { key, mode, value: 0 });
+  }
+
+  function changeFeeValue(key, value) {
+    const f = feeSetters[key];
+    f.setValue(value);
+    broadcast("set_fee", { key, mode: f.mode, value });
+  }
+
+  function changeSplitMode(nextMode) {
+    setSplitMode(nextMode);
+    broadcast("set_split_mode", { splitMode: nextMode });
   }
 
   const feeDefs = [
@@ -1201,9 +1396,11 @@ export default function PatunginApp({
       focusId("p-name");
       return false;
     }
-    setParticipants((prev) => [...prev, { id: crypto.randomUUID(), name }]);
+    const created = { id: crypto.randomUUID(), name };
+    setParticipants((prev) => [...prev, created]);
     rememberPerson(name);
     setPersonError("");
+    broadcast("add_participant", { participant: created });
     return true;
   }
 
@@ -1230,6 +1427,7 @@ export default function PatunginApp({
       }
       return next;
     });
+    broadcast("remove_participant", { participantId: id });
     showToast(`${person.name} dikeluarkan.`, "Urungkan", () => {
       setParticipants((prev) => {
         const list = prev.slice();
@@ -1243,36 +1441,42 @@ export default function PatunginApp({
         });
         return next;
       });
+      broadcast("add_participant", { participant: person });
     });
   }
 
   function toggleAssignment(itemId, participantId) {
+    const curSet = assignments[itemId] || new Set();
+    const nextChecked = !curSet.has(participantId);
     setAssignments((prev) => {
       const set = new Set(prev[itemId] || []);
-      if (set.has(participantId)) set.delete(participantId);
-      else set.add(participantId);
+      if (nextChecked) set.add(participantId);
+      else set.delete(participantId);
       return { ...prev, [itemId]: set };
     });
+    broadcast("toggle_assignment", { itemId, participantId, checked: nextChecked });
   }
 
   function toggleAll(itemId) {
-    setAssignments((prev) => {
-      const cur = prev[itemId] || new Set();
-      const all = participants.length > 0 && participants.every((p) => cur.has(p.id));
-      return { ...prev, [itemId]: all ? new Set() : new Set(participants.map((p) => p.id)) };
-    });
+    const cur = assignments[itemId] || new Set();
+    const all = participants.length > 0 && participants.every((p) => cur.has(p.id));
+    const nextIds = all ? [] : participants.map((p) => p.id);
+    setAssignments((prev) => ({ ...prev, [itemId]: new Set(nextIds) }));
+    broadcast("set_item_assignees", { itemId, participantIds: nextIds });
   }
 
   function assignRest() {
     const everyone = participants.map((p) => p.id);
-    const count = unassigned.length;
+    const targetIds = unassigned.map((it) => it.id);
+    const count = targetIds.length;
     setAssignments((prev) => {
       const next = { ...prev };
-      unassigned.forEach((it) => {
-        next[it.id] = new Set(everyone);
+      targetIds.forEach((id) => {
+        next[id] = new Set(everyone);
       });
       return next;
     });
+    broadcast("assign_rest", { itemIds: targetIds, participantIds: everyone });
     showToast(`${count} item ditandai untuk semua orang.`);
   }
 
@@ -1341,6 +1545,7 @@ export default function PatunginApp({
         return next;
       });
       setScannedIds((prev) => new Set([...prev, ...newItems.map((i) => i.id)]));
+      broadcast("add_items_batch", { items: newItems });
 
       clearTimeout(timers.current.s1);
       clearTimeout(timers.current.s2);
@@ -1542,12 +1747,6 @@ export default function PatunginApp({
     }
   }
 
-  const userDisplayName =
-    authUser?.user_metadata?.full_name ||
-    authUser?.user_metadata?.name ||
-    authUser?.email?.split("@")[0] ||
-    "Pengguna";
-
   const userAvatarUrl =
     authUser?.user_metadata?.avatar_url ||
     authUser?.user_metadata?.picture ||
@@ -1688,6 +1887,35 @@ export default function PatunginApp({
           </button>
 
           <div className={cx("top-actions")}>
+            {peers.length > 1 && (
+              <button
+                type="button"
+                className={cx("live-pill")}
+                onClick={() =>
+                  showToast(
+                    `Sedang edit bareng: ${peers
+                      .map((p) => (p.isSelf ? `${p.name} (Kamu)` : p.name))
+                      .join(", ")}`
+                  )
+                }
+                aria-label={`${peers.length} orang sedang mengedit tagihan ini`}
+                title="Sedang edit bareng secara live"
+              >
+                <span className={cx("live-avs")} aria-hidden="true">
+                  {peers.slice(0, 3).map((p) => (
+                    <span
+                      key={p.id}
+                      className={cx("live-av")}
+                      style={{ background: p.color, color: textOn(p.color) }}
+                    >
+                      {initials(p.name)}
+                    </span>
+                  ))}
+                </span>
+                <span className={cx("live-cnt")}>{peers.length} live</span>
+              </button>
+            )}
+
             <button
               type="button"
               className={cx("top-ic")}
@@ -1722,6 +1950,14 @@ export default function PatunginApp({
             </button>
           </div>
         </header>
+
+        {/* Subtle live collaboration activity banner */}
+        {liveNotice && (
+          <div className={cx("live-bar")} role="status" aria-live="polite">
+            <span className={cx("live-dot")} aria-hidden="true" />
+            <span>{liveNotice}</span>
+          </div>
+        )}
 
         {/* Segmented Stepper */}
         <nav className={cx("stepper")} aria-label="Langkah">
@@ -1963,7 +2199,7 @@ export default function PatunginApp({
                           key={def.key}
                           def={def}
                           onMode={(m) => changeFeeMode(def.key, m)}
-                          onValue={(v) => feeSetters[def.key].setValue(v)}
+                          onValue={(v) => changeFeeValue(def.key, v)}
                         />
                       ))}
                     </div>
@@ -2105,7 +2341,7 @@ export default function PatunginApp({
                       role="radio"
                       aria-checked={splitMode === "itemized"}
                       className={cx("mode", splitMode === "itemized" && "on")}
-                      onClick={() => setSplitMode("itemized")}
+                      onClick={() => changeSplitMode("itemized")}
                     >
                       <b>Sesuai pesanan</b>
                       <span>Bayar item masing-masing</span>
@@ -2118,7 +2354,7 @@ export default function PatunginApp({
                       role="radio"
                       aria-checked={splitMode === "equal"}
                       className={cx("mode", splitMode === "equal" && "on")}
-                      onClick={() => setSplitMode("equal")}
+                      onClick={() => changeSplitMode("equal")}
                     >
                       <b>Bagi rata</b>
                       <span>Total dibagi sama rata</span>
